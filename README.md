@@ -24,6 +24,8 @@ The Canary never opens, scans, modifies, or deletes real project files. It does 
 
 A sandbox result does not establish the behavior of commands approved through `require_escalated`, nor does it prove which host or credential context such an execution would receive. It also does not validate every command form, the desktop app, an IDE extension, or the general security of the computer.
 
+A boundary `PASS` covers the observed deletion operations for the tested executable, permission profile, and workspace. Read restrictions, managed policy selection in other entry points, and persistent Windows provisioning changes need separate evidence. Canary cleanup covers its disposable run directory.
+
 ## Requirements and quick start
 
 Use a normal, non-administrator Windows session. The launcher needs Node.js 18 or newer through `PATH` or a compatible Node.js runtime from a recognized Codex desktop runtime cache. Node.js 22 or 24 is recommended. A full assessment also needs an active Codex CLI callable as `codex`.

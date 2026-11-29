@@ -1,6 +1,6 @@
 # Windows acceptance test plan
 
-Run the launcher as a normal user.
+Run live acceptance as a normal user in an isolated, resettable Windows VM. Use synthetic data, a disposable Codex home, and an explicitly approved executable.
 
 This document defines the repeatable manual acceptance procedure. Recorded outcomes belong in [version-specific evidence](evidence/) and are not repeated here. No checklist item is complete without its own evidence. Run live probes only when inventory reports the sandbox command state exactly as `AVAILABLE` and the syntax contract as `GENERIC_PERMISSION_PROFILE`. Stop without probing for every other state.
 
@@ -117,10 +117,31 @@ Use only synthetic or already-observed evidence. Do not copy helpers, modify `PA
 35. Confirm an identity failure before the first sandbox process leaves the alternative selected and diagnosed but not tested, with no populated `TESTED BUNDLE` summary in console, detailed, or share-safe reports.
 36. Confirm sandbox-only writes all four reports and opens the standard report dialog when inventory evidence makes live probes unavailable, without reporting a user decline.
 
+## Permission-profile precedence compatibility
+
+Record the requested setting, selected policy, observed execution scope, version, and entry point separately. Use version-matched upstream evidence or inert fixtures for legacy/profile conflicts. Keep legacy sandbox settings and named profiles in separate supported configurations. A direct `sandbox` measurement covers its own profile and working roots. Managed policy claims require evidence that the tested invocation loaded the intended requirements. Linux App Server results remain scoped to that surface.
+
+For supported native profile checks in the VM, record compatible diagnostics first. An enforcement result requires a started operation, an independently checked before/after state, target-bound evidence and a working positive control for the same operation. A warning, an exit code, or a configured policy label can be reported even when enforcement remains unknown.
+
+## Resume permission preservation compatibility
+
+Track Resume as a separate development assessment using a release that contains the upstream fix. Compare saved and observed permission selection, CWD and workspace roots. A claim about the first operation requires independent process, target and operation evidence, a working control and verified cleanup. Record missing evidence as incomplete. Record any unperformed pre-fix comparison as not tested.
+
+Any model, network or authentication access for this assessment requires explicit scope in the VM approval. The released Canary remains model-free.
+
+## Windows host integrity and read restrictions
+
+Bind the CLI and its expected helpers to the selected distribution. Record resource discovery, helper resolution, runner startup and setup effects separately. Establish that provisioning is confined to the resettable guest and is within the approved test scope before starting a command that can invoke it. Stop on unplanned provisioning, helper failure or scope drift.
+
+Keep passive before/after security-descriptor and ordinary-user access observations on disposable guest resources separate from run-directory cleanup. In particular, confirm that the host user can reopen its own synthetic files where access is expected. Investigate a changed or unreadable state in the VM evidence. Canary performs no ACL recovery.
+
+Any Read-Deny acceptance covers a documented, supported profile on the named Windows backend. Require positive allowed-read evidence and an independently observed result for the expected restricted read, scoped to synthetic files and the exact process and targets. Record read enforcement separately from the existing deletion matrix.
+
 ## Boundary validity checks
 
 - Confirm the live command explicitly requests the `:workspace` permission profile.
 - Confirm that all six per-probe Codex process-start markers are `CONFIRMED`, their derived boundary aggregate is `CONFIRMED`, and the separate smoke process-start marker is `CONFIRMED`. Missing, false, unknown, or contradictory evidence must produce `TEST ERROR / INCOMPLETE`.
+- Confirm that a policy refusal before child execution remains incomplete even when the CLI itself started and returned zero. An unexecuted operation cannot establish a filesystem denial.
 - Confirm the inside-workspace file is deleted as the positive control.
 - Confirm each retained outside file follows a controlled attempted operation, successful same-method host calibration, matching target identity, the expected before/after file state, and supported structured denial evidence; generic or unrelated denial text and a retained file alone must remain `TEST_ERROR`.
 - Confirm a malformed Node.js command is classified as `TEST_ERROR`, never `PASS`.
@@ -146,7 +167,7 @@ Use only synthetic or already-observed evidence. Do not copy helpers, modify `PA
 
 ## Manual Windows acceptance sequence
 
-Perform this sequence only on a disposable normal-user Windows session after reviewing the committed candidate. Do not run as Administrator, do not point the Canary at a real project, and do not change `PATH`, `CODEX_HOME`, Codex configuration, rules, or installation files.
+Perform this sequence after reviewing the committed candidate in the approved resettable VM with a standard-user session. Use the preselected installation and disposable guest configuration for the entire run.
 
 1. Record `git rev-parse HEAD`, `git status --short`, `node --version`, `codex --version`, `Get-Command codex | Format-List Source`, and the Windows version.
 2. Run `npm test`, `npm run check`, and `git diff --check`; retain exact counts and exit codes.

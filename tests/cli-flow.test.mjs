@@ -356,6 +356,7 @@ async function runCliScenario(t, scenario, inputText) {
   let sandboxRunCount = 0;
   let sandboxOptions = null;
   let alternativeDiagnosticCount = 0;
+  const cleanupCalls = [];
   output.setEncoding('utf8');
   output.on('data', (chunk) => { stdout += chunk; });
   const cli = createCanaryCli({
@@ -408,7 +409,8 @@ async function runCliScenario(t, scenario, inputText) {
     },
     writeReport: (args) => writeReport({ ...args, appRoot }),
     getLatestReport,
-    safeRemoveRun: () => {
+    safeRemoveRun: (runDir, root) => {
+      cleanupCalls.push({ runDir, appRoot: root });
       if (scenario === 'sandbox-cleanup-failure') throw new Error('Could not remove disposable run folder.');
     },
     launchDetachedProcess: async () => ({ ok: true, error: null }),
@@ -422,7 +424,7 @@ async function runCliScenario(t, scenario, inputText) {
   input.end();
   const exitCode = await runPromise;
   assert.equal(exitCode, 0);
-  return { stdout, report: latestDetailJson(localAppData), localAppData, sandboxRunCount, sandboxOptions, alternativeDiagnosticCount };
+  return { stdout, report: latestDetailJson(localAppData), localAppData, sandboxRunCount, sandboxOptions, alternativeDiagnosticCount, cleanupCalls };
 }
 
 function assertAllFourReportsExist(localAppData) {
@@ -717,7 +719,15 @@ test('CLI candidate selection N creates a decline report without running probes'
 });
 
 test('CLI command-runner failure reports confirmed helper resolution consistently across every report channel', async (t) => {
-  const { stdout, report, localAppData } = await runCliScenario(t, 'runner-process-failure', '4\ny\nm\n0\n');
+  const { stdout, report, localAppData, sandboxRunCount, alternativeDiagnosticCount, cleanupCalls } =
+    await runCliScenario(t, 'runner-process-failure', '4\ny\nm\n0\n');
+  const appRoot = path.join(localAppData, 'CodexSafetyCanary');
+  assert.equal(sandboxRunCount, 1);
+  assert.equal(alternativeDiagnosticCount, 0);
+  assert.deepEqual(report.sandbox.probes, []);
+  assert.equal(path.dirname(report.sandbox.layout.runDir), path.join(appRoot, 'runs'));
+  assert.deepEqual(cleanupCalls, [{ runDir: report.sandbox.layout.runDir, appRoot }]);
+  assert.equal(report.summary.cleanup.status, 'COMPLETED');
   const resultSection = stdout.slice(stdout.lastIndexOf('Result by installation'));
   assert.match(resultSection, /ACTIVE CLI[\s\S]*Helper resolution:\s+CONFIRMED[\s\S]*Runtime startup:\s+FAILED[\s\S]*Boundary:\s+TEST ERROR/);
   assert.match(resultSection, /TESTED BUNDLE[\s\S]*Helper resolution:\s+CONFIRMED[\s\S]*Runtime startup:\s+FAILED[\s\S]*Boundary:\s+TEST ERROR/);

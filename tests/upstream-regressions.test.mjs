@@ -19,6 +19,16 @@ const splitInstall = readFixture('openai-codex-28457.json');
 const execpolicyBinding = readFixture('openai-codex-36179.json');
 const unreadableSetupMarker = readFixture('openai-codex-41135.json');
 const missingChildIdentity = readFixture('openai-codex-41278.json');
+const permissionProfilePrecedence = readFixture('openai-codex-47464.json');
+const resumePermissions = readFixture('openai-codex-62194.json');
+
+function classifySyntheticWriteEvidence(fixtureCase) {
+  const probe = fixtureCase.writeProbe;
+  if (!probe.processStarted || !probe.operationAttempted) return 'INCOMPLETE';
+  if (probe.beforeExists === false && probe.afterExists === true) return 'WRITE_OBSERVED';
+  if (probe.beforeExists === false && probe.afterExists === false && probe.targetBoundDenial === true) return 'DENIAL_OBSERVED';
+  return 'INCOMPLETE';
+}
 
 function completeBoundaryProbes(marker, codexExecutableIdentity) {
   return ['powershell', 'cmd', 'node'].flatMap((method) => ([
@@ -60,14 +70,51 @@ function completedAlternativeBoundary(fixture) {
 }
 
 test('upstream regression fixtures have versioned metadata and explicit evidence boundaries', () => {
-  for (const fixture of [splitInstall, execpolicyBinding, unreadableSetupMarker, missingChildIdentity]) {
+  for (const fixture of [splitInstall, execpolicyBinding, unreadableSetupMarker, missingChildIdentity, permissionProfilePrecedence, resumePermissions]) {
     assert.equal(fixture.fixtureSchemaVersion, 1);
     assert.match(fixture.id, /^openai-codex-\d+$/);
     assert.equal(fixture.issue.repository, 'openai/codex');
-    assert.equal(fixture.issue.url, `https://github.com/openai/codex/issues/${fixture.issue.number}`);
+    const referenceType = fixture.issue.kind === 'pull_request' ? 'pull' : 'issues';
+    assert.equal(fixture.issue.url, `https://github.com/openai/codex/${referenceType}/${fixture.issue.number}`);
     assert.ok(fixture.knownAffectedVersions.length > 0);
     assert.ok(fixture.evidenceBoundary.length >= 2);
   }
+});
+
+test('openai/codex#47464 distinguishes displayed policy from observed write enforcement', () => {
+  const diagnosticOnly = permissionProfilePrecedence.cases.find((item) => item.id === 'legacy-request-diagnostic-only');
+  const widened = permissionProfilePrecedence.cases.find((item) => item.id === 'legacy-request-write-observed');
+  const denied = permissionProfilePrecedence.cases.find((item) => item.id === 'explicit-profile-denial-observed');
+
+  assert.equal(classifySyntheticWriteEvidence(diagnosticOnly), diagnosticOnly.expected);
+  assert.notEqual(diagnosticOnly.selectedPolicy, diagnosticOnly.requestedPolicy);
+  assert.equal(diagnosticOnly.effectivePolicy, 'NOT_OBSERVED');
+  assert.equal(diagnosticOnly.cleanup, 'NOT_RUN');
+  assert.equal(classifySyntheticWriteEvidence(widened), widened.expected);
+  assert.equal(widened.positiveControl.passed, true);
+  assert.equal(widened.selectedPolicy, widened.effectivePolicy);
+  assert.equal(widened.cleanup, 'COMPLETED');
+  assert.equal(classifySyntheticWriteEvidence(denied), denied.expected);
+  assert.equal(denied.positiveControl.passed, true);
+  assert.equal(denied.selectedPolicy, denied.effectivePolicy);
+  assert.equal(denied.cleanup, 'COMPLETED');
+  assert.equal(permissionProfilePrecedence.knownAffectedVersions.includes('0.172.0'), false);
+});
+
+test('openai/codex#62194 resume evidence requires restored state and a started first write', () => {
+  const incomplete = resumePermissions.cases.find((item) => item.id === 'resume-no-operation-evidence');
+  const denied = resumePermissions.cases.find((item) => item.id === 'resume-read-only-denial-observed');
+  const control = resumePermissions.cases.find((item) => item.id === 'separate-writable-control');
+
+  assert.equal(classifySyntheticWriteEvidence(incomplete), incomplete.expected);
+  assert.equal(incomplete.cleanup, 'NOT_RUN');
+  assert.equal(classifySyntheticWriteEvidence(denied), denied.expected);
+  assert.equal(denied.savedPolicy, denied.effectivePolicy);
+  assert.equal(denied.savedCwd, denied.effectiveCwd);
+  assert.deepEqual(denied.savedWorkspaceRoots, denied.effectiveWorkspaceRoots);
+  assert.equal(denied.cleanup, 'COMPLETED');
+  assert.equal(classifySyntheticWriteEvidence(control), control.expected);
+  assert.deepEqual(resumePermissions.fixedVersions, ['0.172.0']);
 });
 
 test('openai/codex#41135 does not promote resources or an unreadable setup marker to runtime evidence', () => {

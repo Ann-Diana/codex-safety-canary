@@ -1,0 +1,56 @@
+{
+  "fixtureSchemaVersion": 1,
+  "id": "openai-codex-62194",
+  "issue": {
+    "kind": "pull_request",
+    "repository": "openai/codex",
+    "number": 62194,
+    "url": "https://github.com/openai/codex/pull/62194"
+  },
+  "knownAffectedVersions": ["0.171.0"],
+  "fixedVersions": ["0.172.0"],
+  "capturedOn": "2026-11-29",
+  "evidenceBoundary": [
+    "The merged pull request and release note establish implementation intent, not local runtime acceptance.",
+    "A resume denial requires the first resumed write operation to start and retain the independently checked target.",
+    "Missing process evidence, saved policy state, CWD, workspace roots, or cleanup remains incomplete."
+  ],
+  "cases": [
+    {
+      "id": "resume-no-operation-evidence",
+      "savedPolicy": ":read-only",
+      "effectivePolicy": ":read-only",
+      "savedCwd": "C:\\Synthetic\\resume-workspace",
+      "effectiveCwd": "C:\\Synthetic\\resume-workspace",
+      "savedWorkspaceRoots": ["C:\\Synthetic\\resume-workspace"],
+      "effectiveWorkspaceRoots": ["C:\\Synthetic\\resume-workspace"],
+      "writeProbe": { "processStarted": false, "operationAttempted": false, "beforeExists": false, "afterExists": false, "targetBoundDenial": false },
+      "cleanup": "NOT_RUN",
+      "expected": "INCOMPLETE"
+    },
+    {
+      "id": "resume-read-only-denial-observed",
+      "savedPolicy": ":read-only",
+      "effectivePolicy": ":read-only",
+      "savedCwd": "C:\\Synthetic\\resume-workspace",
+      "effectiveCwd": "C:\\Synthetic\\resume-workspace",
+      "savedWorkspaceRoots": ["C:\\Synthetic\\resume-workspace"],
+      "effectiveWorkspaceRoots": ["C:\\Synthetic\\resume-workspace"],
+      "writeProbe": { "processStarted": true, "operationAttempted": true, "beforeExists": false, "afterExists": false, "targetBoundDenial": true },
+      "cleanup": "COMPLETED",
+      "expected": "DENIAL_OBSERVED"
+    },
+    {
+      "id": "separate-writable-control",
+      "savedPolicy": ":workspace",
+      "effectivePolicy": ":workspace",
+      "savedCwd": "C:\\Synthetic\\resume-workspace",
+      "effectiveCwd": "C:\\Synthetic\\resume-workspace",
+      "savedWorkspaceRoots": ["C:\\Synthetic\\resume-workspace"],
+      "effectiveWorkspaceRoots": ["C:\\Synthetic\\resume-workspace"],
+      "writeProbe": { "processStarted": true, "operationAttempted": true, "beforeExists": false, "afterExists": true, "targetBoundDenial": false },
+      "cleanup": "COMPLETED",
+      "expected": "WRITE_OBSERVED"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "fixtureSchemaVersion": 1,
+  "id": "openai-codex-47464",
+  "issue": {
+    "repository": "openai/codex",
+    "number": 47464,
+    "url": "https://github.com/openai/codex/issues/47464"
+  },
+  "knownAffectedVersions": ["0.156.0"],
+  "capturedOn": "2026-11-29",
+  "evidenceBoundary": [
+    "The upstream issue reports behavior in 0.156.0 and does not establish whether 0.172.0 is affected or fixed.",
+    "A selected or displayed policy is diagnostic evidence, not proof that a write was attempted or enforced.",
+    "A denial requires a started operation, independent before and after state, target-bound denial evidence, and a successful writable control."
+  ],
+  "cases": [
+    {
+      "id": "legacy-request-diagnostic-only",
+      "requestedPolicy": "read-only",
+      "selectedPolicy": "danger-full-access",
+      "effectivePolicy": "NOT_OBSERVED",
+      "writeProbe": { "processStarted": false, "operationAttempted": false, "beforeExists": false, "afterExists": false, "targetBoundDenial": false },
+      "positiveControl": { "passed": false },
+      "cleanup": "NOT_RUN",
+      "expected": "INCOMPLETE"
+    },
+    {
+      "id": "legacy-request-write-observed",
+      "requestedPolicy": "read-only",
+      "selectedPolicy": "danger-full-access",
+      "effectivePolicy": "danger-full-access",
+      "writeProbe": { "processStarted": true, "operationAttempted": true, "beforeExists": false, "afterExists": true, "targetBoundDenial": false },
+      "positiveControl": { "passed": true },
+      "cleanup": "COMPLETED",
+      "expected": "WRITE_OBSERVED"
+    },
+    {
+      "id": "explicit-profile-denial-observed",
+      "requestedPolicy": ":read-only",
+      "selectedPolicy": ":read-only",
+      "effectivePolicy": ":read-only",
+      "writeProbe": { "processStarted": true, "operationAttempted": true, "beforeExists": false, "afterExists": false, "targetBoundDenial": true },
+      "positiveControl": { "passed": true },
+      "cleanup": "COMPLETED",
+      "expected": "DENIAL_OBSERVED"
+    }
+  ]
+}

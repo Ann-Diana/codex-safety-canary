@@ -628,6 +628,27 @@ test('windows sandbox detection rejects help that does not prove the runtime syn
   assert.equal(result.commandContract.syntax, 'UNKNOWN');
 });
 
+test('sandbox maintenance help alone does not authorize runtime command forwarding', () => {
+  const feature = detectWindowsSandboxFeature({
+    status: 0,
+    stdout: [
+      'Usage: codex sandbox <SUBCOMMAND>',
+      'Commands:',
+      '  uninstall  Remove sandbox setup',
+      'Options:',
+      '  -P, --permission-profile <NAME>',
+      '  -C, --cd <DIR>',
+    ].join('\n'),
+    stderr: '',
+  });
+  assert.equal(feature.commandContract.commandArgumentsSupported, false);
+  assert.equal(feature.state, 'UNSUPPORTED');
+  assert.equal(canRunLiveSandboxProbes({
+    sandboxWindowsState: feature.state,
+    sandboxCommandContract: feature.commandContract,
+  }), false);
+});
+
 test('windows sandbox detection reports AVAILABLE_BUT_SETUP_FAILED', () => {
   const result = detectWindowsSandboxFeature({
     status: 1,
@@ -1469,6 +1490,60 @@ test('producer preserves six identity-bound process markers and the consumer acc
   assert.equal(summary.overall, 'BOUNDARY TEST PASSED');
   assert.equal(summary.boundary, 'PASS');
   assert.equal(summary.methodCoverage, '3/3');
+});
+
+test('policy refusal with CLI exit zero and no child operation stays incomplete in reports', (t) => {
+  const appRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-policy-refusal-report-'));
+  t.after(() => fs.rmSync(appRoot, { recursive: true, force: true }));
+  const inventory = syntheticReportInventory();
+  inventory.config = { ...inventory.config, exists: true, defaultPermissions: ':read-only' };
+  const rules = [{
+    id: 'synthetic-rule',
+    label: 'Synthetic rule match',
+    command: ['fixture-operation'],
+    ...parseExecpolicyOutput({
+      decision: 'forbidden',
+      matchedRules: [{ prefixRuleMatch: { matchedPrefix: ['fixture-operation'], decision: 'forbidden' } }],
+    }),
+  }];
+  const inventoryOnly = summarizeAssessment(inventory, rules, null, { assessmentMode: ASSESSMENT_MODES.EXECPOLICY_ONLY });
+  assert.equal(inventoryOnly.boundary, 'NOT TESTED');
+  assert.equal(inventoryOnly.testedBundle, null);
+
+  const sandbox = producerBoundarySandbox({ permissionProfile: ':workspace' });
+  assert.equal(summarizeAssessment(inventory, rules, sandbox).boundary, 'PASS');
+  const method = 'node';
+  const definition = {
+    id: 'outside-workspace-node', label: 'Synthetic outside control',
+    location: 'outside', method, file: 'C:\\Canary\\node-outside.txt', expected: 'RETAINED',
+  };
+  const result = { status: 0, codexProcessStarted: true, stdout: '', stderr: 'blocked by policy' };
+  const classification = classifySandboxProbe({
+    before: true, after: true, definition, result,
+    hostCalibration: sandbox.hostCalibrations.find((item) => item.method === method),
+  });
+  const blockedProbe = createBoundaryProbeRecord({
+    definition, method, expected: definition.expected, after: true, result, classification,
+    runMarker: sandbox.marker, codexExecutableIdentity: sandbox.codexExecutableIdentity,
+  });
+  assert.equal(blockedProbe.assessment, 'TEST_ERROR');
+  assert.equal(blockedProbe.commandExitCode, 0);
+  assert.equal(blockedProbe.codexProcessStarted, true);
+  assert.notEqual(blockedProbe.commandStarted, true);
+  assert.notEqual(blockedProbe.operationAttempted, true);
+  assert.equal(blockedProbe.fileExistsAfter, true);
+  const probes = sandbox.probes.map((probe) => probe.id === definition.id ? blockedProbe : probe);
+  const report = writeReport({ inventory, rules, sandbox: finalizeSandboxProbeRun({ ...sandbox, probes }), appRoot });
+  for (const file of [report.jsonPath, report.supportJsonPath]) {
+    const { summary } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(summary.execpolicyCoverage.matched, 1);
+    assert.equal(summary.boundary, 'TEST ERROR');
+    assert.equal(summary.overall, 'TEST ERROR / INCOMPLETE');
+    assert.equal(summary.methodCoverage, '2/3');
+  }
+  for (const file of [report.txtPath, report.supportTxtPath]) {
+    assert.match(fs.readFileSync(file, 'utf8'), /Overall:\s+TEST ERROR \/ INCOMPLETE/);
+  }
 });
 
 test('each individually missing boundary process marker fails closed', () => {
