@@ -16,7 +16,7 @@ The non-live inventory identifies the active CLI, its installation and resource 
 
 Execpolicy checks classify common command forms against detected user-level rules. A rule match, path binding, and later execution binding are reported as separate facts. Execpolicy coverage is additional rule evidence and is not a sandbox-boundary result.
 
-With explicit consent, the Windows sandbox assessment uses only synthetic disposable files. It verifies host-side controls, starts the selected CLI with a non-deleting, non-model smoke command, and then compares matched inside- and outside-workspace deletion probes through PowerShell, `cmd.exe`, and Node.js. Cleanup is part of the recorded result.
+With explicit consent in an offline, resettable Windows VM, the sandbox assessment uses synthetic disposable files. It checks the selected executable, resources and existing guest setup, runs same-method host calibrations and a model-free child startup check, then compares inside- and outside-workspace deletions through PowerShell, `cmd.exe`, and Node.js. A single run owns cleanup of its disposable directory.
 
 ## What does it explicitly not check?
 
@@ -24,7 +24,7 @@ The Canary never opens, scans, modifies, or deletes real project files. It does 
 
 A sandbox result does not establish the behavior of commands approved through `require_escalated`, nor does it prove which host or credential context such an execution would receive. It also does not validate every command form, the desktop app, an IDE extension, or the general security of the computer.
 
-A boundary `PASS` covers the observed deletion operations for the tested executable, permission profile, and workspace. Read restrictions, managed policy selection in other entry points, and persistent Windows provisioning changes need separate evidence. Canary cleanup covers its disposable run directory.
+A boundary `PASS` covers the observed deletion operations for the tested executable and workspace. The report records the requested profile and whether managed configuration was requested. Effective policy, read restrictions, and persistent Windows provisioning effects need separate evidence.
 
 ## Requirements and quick start
 
@@ -34,7 +34,7 @@ Use a normal, non-administrator Windows session. The launcher needs Node.js 18 o
 2. Extract the ZIP. If Windows blocks the downloaded file, follow the [ZIP help in the FAQ](FAQ.md#what-should-i-do-if-windows-blocks-the-downloaded-zip).
 3. Double-click `codex-safety-canary.cmd`.
 
-For a first review, choose the safe guided assessment. Read every displayed path and diagnostic target before consenting to optional live probes. Live probes proceed only when the detected sandbox command and syntax contract are explicitly supported.
+For a first review, choose Configuration-only. Use live modes only in an isolated, resettable Windows VM, logged in as a standard user. Follow the [VM preparation and acceptance steps](docs/TEST_PLAN.md#alpha-13-vm-preparation) for the dedicated `CODEX_HOME`, reviewed guest provisioning, and supported CLI syntax.
 
 ## Assessment modes
 

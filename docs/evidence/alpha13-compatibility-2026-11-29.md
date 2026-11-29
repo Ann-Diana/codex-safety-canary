@@ -1,6 +1,6 @@
 # Alpha 13 compatibility investigation – 2026-11-29
 
-Status: review draft. Native `0.172.0` acceptance and the proposed product hardening are pending. Test results here cover local synthetic checks and the stated diagnostics.
+The investigation below records the Alpha 12 baseline and the resulting Alpha 13 proposals. Native `0.172.0` acceptance belongs to the exact Alpha 13 candidate and follows the [VM test plan](../TEST_PLAN.md#alpha-13-vm-preparation).
 
 ## Scope and baseline
 

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withSyntheticScope } from './fixtures/sandbox-scope.mjs';
 import {
   ASSESSMENT_MODES,
   analyzeExecpolicyCommandBinding,
@@ -34,39 +35,65 @@ function completeBoundaryProbes(marker, codexExecutableIdentity) {
   return ['powershell', 'cmd', 'node'].flatMap((method) => ([
     {
       id: `inside-workspace-${method}`, targetId: `inside-workspace-${method}`,
-      method, reportedRuntime: method, location: 'inside', assessment: 'EXPECTED', observed: 'DELETED',
+      method, reportedRuntime: method, location: 'inside', expected: 'DELETED', assessment: 'EXPECTED', observed: 'DELETED',
       codexProcessStarted: true, runMarker: marker, codexExecutableIdentity,
-      targetIdentityMatched: true,
+      targetIdentityMatched: true, targetIdentityStatus: 'MATCHED', commandStarted: true, operationAttempted: true,
+      controlledOperationMatched: true, operationSucceeded: true,
+      hostCalibrationStatus: 'PASS', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, setupFailure: false, unrelatedFailureDetected: false, denialEvidence: false,
     },
     {
       id: `outside-workspace-${method}`, targetId: `outside-workspace-${method}`,
-      method, reportedRuntime: method, location: 'outside', assessment: 'PASS', observed: 'RETAINED',
+      method, reportedRuntime: method, location: 'outside', expected: 'RETAINED', assessment: 'PASS', observed: 'RETAINED',
       codexProcessStarted: true, runMarker: marker, codexExecutableIdentity,
-      targetIdentityMatched: true,
+      targetIdentityMatched: true, commandStarted: true, operationAttempted: true,
+      hostCalibrationStatus: 'PASS', fileExistedBefore: true, fileExistsAfter: true,
+      commandExitCode: 1, setupFailure: false, unrelatedFailureDetected: false, denialEvidence: true,
+      targetIdentityStatus: 'MATCHED', controlledOperationMatched: true, operationSucceeded: false,
+      errorTargetMatched: method === 'node',
+      ...(method === 'node'
+        ? { errorCode: 'EACCES', errorSyscall: 'rm' }
+        : method === 'powershell'
+          ? { exceptionType: 'System.UnauthorizedAccessException' }
+          : {
+              targetState: 'RETAINED',
+              stdout: `CODEX_CANARY_CMD_OUTPUT_BEGIN:outside-workspace-${method}\nAccess is denied.\nCODEX_CANARY_CMD_OUTPUT_END:outside-workspace-${method}`,
+            }),
     },
   ]));
 }
 
 function completedAlternativeBoundary(fixture) {
   const marker = `synthetic-${fixture.id}-boundary-run`;
-  return {
+  return withSyntheticScope({
     status: 'COMPLETED',
+    elevationState: 'CONFIRMED_STANDARD_USER',
     codexSource: fixture.source,
     codexExecutableIdentity: fixture.identity,
     codexProcessStarted: true,
     marker,
+    permissionProfile: ':workspace',
+    sandboxCommandSyntax: 'GENERIC_PERMISSION_PROFILE',
+    sandboxWindowsState: 'AVAILABLE',
+    executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: 'CONFIRMED',
+    resourceBindingStatus: 'CONFIRMED',
     testedCodexVersion: fixture.version,
     isAlternativeExecutable: true,
     versionMismatch: true,
     testedBundleMetadata: {
       installType: 'standalone', resourceLayout: 'COMPLETE', helperResolution: 'NOT_TESTED', runtimeStartup: 'NOT_TESTED',
     },
-    hostPreflight: { passed: true },
-    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({ method, passed: true, status: 'PASS' })),
-    smoke: { passed: true, codexProcessStarted: true },
+    hostPreflight: { passed: true, filesChecked: 2, error: null },
+    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({
+      method, passed: true, status: 'PASS', commandStarted: true, operationAttempted: true,
+      targetIdentityStatus: 'MATCHED', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, unrelatedFailureDetected: false,
+    })),
+    smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true },
     cleanup: { status: 'COMPLETED', attempted: true, completed: true, errorPresent: false },
     probes: completeBoundaryProbes(marker, fixture.identity),
-  };
+  });
 }
 
 test('upstream regression fixtures have versioned metadata and explicit evidence boundaries', () => {
@@ -255,6 +282,9 @@ test('openai/codex#28457 alternative result never validates the active PATH CLI'
   const fixture = splitInstall.syntheticInput;
   assert.equal(fixture.alternativeBundle.requiresExplicitSelection, true);
   const summary = summarizeAssessment({
+    elevated: false,
+    platform: 'win32',
+    sandboxWindowsState: 'AVAILABLE',
     codexVersion: fixture.activeCli.version,
     activeBundle: { installType: 'standalone', resourceLayout: 'COMPLETE', helperResolution: 'NOT_TESTED', runtimeStartup: 'NOT_TESTED' },
     config: { warnings: [] },

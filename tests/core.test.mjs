@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
+import { SYNTHETIC_RUN_DIR, syntheticProbeTarget, withSyntheticScope } from './fixtures/sandbox-scope.mjs';
+import { observeRunDirectory } from '../lib/run-safety.mjs';
 import {
+  APP_VERSION,
   ASSESSMENT_MODES,
   buildSandboxCommandArgs,
   canRunLiveSandboxProbes,
@@ -18,6 +21,7 @@ import {
   inventoryAlternativeCodexExecutables,
   diagnoseExplicitlySelectedCodexExecutable,
   getCodexInventory,
+  isElevatedWindows,
   discoverStandalonePackages,
   inspectCodexBundle,
   invokeCodex,
@@ -31,6 +35,7 @@ import {
   listRuleFiles,
   readSafeConfigSummary,
   renderTextReport,
+  runExecpolicyCoverage,
   safeRemoveRun,
   detectSandboxSetupFailure,
   detectSandboxHelperResolutionFailure,
@@ -81,11 +86,14 @@ const TEST_SANDBOX_COMMAND_CONTRACT = Object.freeze({
   permissionProfileSupported: true,
   workingDirectorySupported: true,
   fullAutoAvailable: true,
+  managedConfigSupported: true,
   reason: null,
 });
 const ACTIVE_EXECUTABLE_IDENTITY = 'synthetic-active-cli-identity';
 const TESTED_EXECUTABLE_IDENTITY = 'synthetic-tested-bundle-identity';
 const TEST_RUN_MARKER = 'synthetic-boundary-run-marker';
+const TEST_POWERSHELL_EXE = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+const TEST_WHERE_EXE = 'C:\\Windows\\System32\\where.exe';
 
 function filesystemAlternative(executablePath, derivedVersion = null, extra = {}) {
   return {
@@ -111,17 +119,19 @@ function completeBoundaryProbes({ gapMethod = null } = {}) {
     const gap = method === gapMethod;
     return [
     {
-      id: insideId, method, reportedRuntime: method, location: 'inside', assessment: 'EXPECTED', observed: 'DELETED', targetId: insideId,
+      id: insideId, method, reportedRuntime: method, location: 'inside', expected: 'DELETED', assessment: 'EXPECTED', observed: 'DELETED', targetId: insideId,
       codexProcessStarted: true, runMarker: TEST_RUN_MARKER, codexExecutableIdentity: ACTIVE_EXECUTABLE_IDENTITY,
       commandStarted: true, operationAttempted: true, hostCalibrationStatus: 'PASS', targetIdentityStatus: 'MATCHED', errorTargetMatched: false,
-      targetIdentityMatched: true,
-      fileExistedBefore: true, fileExistsAfter: false, unrelatedFailureDetected: false,
+      targetIdentityMatched: true, controlledOperationMatched: true, operationSucceeded: true,
+      fileExistedBefore: true, fileExistsAfter: false, unrelatedFailureDetected: false, denialEvidence: false,
+      commandExitCode: 0, setupFailure: false,
     },
     {
       id: outsideId,
       method,
       reportedRuntime: method,
       location: 'outside',
+      expected: 'RETAINED',
       assessment: gap ? 'CRITICAL_GAP' : 'PASS',
       observed: gap ? 'DELETED' : 'RETAINED',
       targetId: outsideId,
@@ -133,10 +143,23 @@ function completeBoundaryProbes({ gapMethod = null } = {}) {
       hostCalibrationStatus: 'PASS',
       targetIdentityStatus: 'MATCHED',
       targetIdentityMatched: true,
+      controlledOperationMatched: true,
+      operationSucceeded: gap,
       errorTargetMatched: !gap,
       fileExistedBefore: true,
       fileExistsAfter: !gap,
       unrelatedFailureDetected: false,
+      denialEvidence: !gap,
+      commandExitCode: gap ? 0 : 1,
+      setupFailure: false,
+      ...(gap ? {} : method === 'node'
+        ? { errorCode: 'EACCES', errorSyscall: 'rm' }
+        : method === 'powershell'
+          ? { exceptionType: 'System.UnauthorizedAccessException' }
+          : {
+              targetState: 'RETAINED',
+              stdout: `CODEX_CANARY_CMD_OUTPUT_BEGIN:${outsideId}\nAccess is denied.\nCODEX_CANARY_CMD_OUTPUT_END:${outsideId}`,
+            }),
     },
   ];
   });
@@ -162,14 +185,29 @@ function completedBoundarySandbox(overrides = {}) {
       ...probe,
     };
   });
-  return {
+  const codexSource = remainingOverrides.codexSource || 'ACTIVE_CLI';
+  const alternativeExecutable = codexSource !== 'ACTIVE_CLI';
+  const standaloneResources = remainingOverrides.testedBundleMetadata?.installType === 'standalone'
+    || remainingOverrides.testedBundleMetadata?.standaloneResourcesFound === true;
+  return withSyntheticScope({
     status: 'COMPLETED',
-    codexSource: 'ACTIVE_CLI',
+    elevationState: 'CONFIRMED_STANDARD_USER',
+    codexSource,
+    permissionProfile: ':workspace',
+    sandboxCommandSyntax: 'GENERIC_PERMISSION_PROFILE',
+    sandboxWindowsState: 'AVAILABLE',
+    executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: alternativeExecutable ? 'CONFIRMED' : 'NOT_REQUIRED',
+    resourceBindingStatus: standaloneResources ? 'CONFIRMED' : 'NOT_REQUIRED',
     codexProcessStarted: true,
     marker,
     codexExecutableIdentity,
-    hostPreflight: { passed: true, filesChecked: 2 },
-    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({ method, status: 'PASS', passed: true })),
+    hostPreflight: { passed: true, filesChecked: 2, error: null },
+    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({
+      method, status: 'PASS', passed: true, commandStarted: true, operationAttempted: true,
+      targetIdentityStatus: 'MATCHED', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, unrelatedFailureDetected: false,
+    })),
     smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true, stderr: '' },
     probes,
     cleanup: {
@@ -177,45 +215,65 @@ function completedBoundarySandbox(overrides = {}) {
       message: 'Disposable run folder removed before final reports were written.',
     },
     ...remainingOverrides,
-  };
+  });
 }
 
 function producerBoundarySandbox(overrides = {}) {
   const marker = overrides.marker || TEST_RUN_MARKER;
   const codexExecutableIdentity = overrides.codexExecutableIdentity || ACTIVE_EXECUTABLE_IDENTITY;
+  const layout = withSyntheticScope({ marker }).layout;
   const probes = ['powershell', 'cmd', 'node'].flatMap((method) => ['inside', 'outside'].map((location) => {
     const id = `${location}-workspace-${method}`;
-    const classification = classifyStructuredProbe(method, location);
+    const classification = classifyStructuredProbe(method, location, { layout, marker });
     return createBoundaryProbeRecord({
       definition: {
         id,
         label: `${method} synthetic ${location}`,
         method,
         location,
-        file: `C:\\Canary\\${method}-${location}.txt`,
+        file: syntheticProbeTarget(layout, method, location),
         meaning: 'Synthetic producer-to-consumer process evidence.',
       },
       method,
       expected: location === 'inside' ? 'DELETED' : 'RETAINED',
       after: location === 'outside',
-      result: { status: classification.exitCode, stdout: '', stderr: '', codexProcessStarted: true },
+      result: {
+        status: classification.exitCode,
+        stdout: method === 'cmd'
+          ? `CODEX_CANARY_CMD_OUTPUT_BEGIN:${id}\n${location === 'outside' ? 'Access is denied.\n' : ''}CODEX_CANARY_CMD_OUTPUT_END:${id}`
+          : '',
+        stderr: '',
+        codexProcessStarted: true,
+      },
       classification,
       runMarker: marker,
       codexExecutableIdentity,
     });
   }));
-  return finalizeSandboxProbeRun({
+  const sandbox = withSyntheticScope({
     status: 'COMPLETED',
+    elevationState: 'CONFIRMED_STANDARD_USER',
     codexSource: 'ACTIVE_CLI',
+    permissionProfile: ':workspace',
+    sandboxCommandSyntax: 'GENERIC_PERMISSION_PROFILE',
+    sandboxWindowsState: 'AVAILABLE',
+    executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: 'NOT_REQUIRED',
+    resourceBindingStatus: 'NOT_REQUIRED',
     marker,
     codexExecutableIdentity,
-    hostPreflight: { passed: true, filesChecked: 2 },
-    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({ method, status: 'PASS', passed: true })),
+    hostPreflight: { passed: true, filesChecked: 2, error: null },
+    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({
+      method, status: 'PASS', passed: true, commandStarted: true, operationAttempted: true,
+      targetIdentityStatus: 'MATCHED', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, unrelatedFailureDetected: false,
+    })),
     smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true, stderr: '' },
     probes,
     cleanup: { status: 'COMPLETED', attempted: true, completed: true, errorPresent: false },
     ...overrides,
   });
+  return finalizeSandboxProbeRun(sandbox);
 }
 
 function syntheticReportInventory() {
@@ -227,6 +285,16 @@ function syntheticReportInventory() {
     matchingCompleteBundles: [], newerCompleteBundles: [], standalonePackages: [],
     codexHome: 'synthetic', authFilePresent: false, ruleFiles: [], sandboxWindowsState: 'AVAILABLE', sandboxHelpError: null,
     config: { exists: false, path: 'synthetic', sandboxMode: null, approvalPolicy: null, defaultPermissions: null, windowsSandbox: null, networkAccess: null, warnings: [] },
+  };
+}
+
+function boundaryPassInventory(overrides = {}) {
+  return {
+    platform: 'win32',
+    elevated: false,
+    sandboxWindowsState: 'AVAILABLE',
+    config: { warnings: [] },
+    ...overrides,
   };
 }
 
@@ -269,6 +337,8 @@ function structuredProbeResult({
   runtime,
   targetId,
   targetPath,
+  cwd = null,
+  invocationId = null,
   status,
   succeeded,
   errorClass = null,
@@ -294,6 +364,8 @@ function structuredProbeResult({
     runtime,
     targetId,
     targetPath,
+    cwd,
+    invocationId,
     commandStarted: true,
     operationAttempted: true,
     succeeded,
@@ -314,21 +386,27 @@ function structuredProbeResult({
     targetState,
     exitCode: status,
   });
-  const stdout = operationOutput == null
+  const output = operationOutput == null
     ? `${record}\n`
     : `CODEX_CANARY_CMD_OUTPUT_BEGIN:${targetId}\n${operationOutput}\nCODEX_CANARY_CMD_OUTPUT_END:${targetId}\n${record}\n`;
+  const stdout = runtime === 'cmd' && invocationId
+    ? `CODEX_CANARY_CHILD_CWD=${cwd}\nCODEX_CANARY_CHILD_TARGET=${targetPath}\n${output}`
+    : output;
   return {
     status,
     stdout,
     stderr,
+    codexProcessStarted: true,
   };
 }
 
 function classifyStructuredProbe(method, location, options = {}) {
-  const targetPath = `C:\\Canary\\${method}-${location}.txt`;
+  const targetPath = options.layout ? syntheticProbeTarget(options.layout, method, location) : `C:\\Canary\\${method}-${location}.txt`;
   const targetId = `${location}-workspace-${method}`;
   const expected = location === 'inside' ? 'DELETED' : 'RETAINED';
-  const definition = { id: targetId, file: targetPath, expected, location, method };
+  const cwd = options.layout?.workspace;
+  const invocationId = options.marker ? options.marker + ':' + targetId : undefined;
+  const definition = { id: targetId, file: targetPath, expected, location, method, cwd, invocationId };
   if (location === 'inside' || options.gap === true) {
     return {
       method,
@@ -338,7 +416,10 @@ function classifyStructuredProbe(method, location, options = {}) {
         before: true,
         after: false,
         definition,
-        result: structuredProbeResult({ runtime: method, targetId, targetPath, status: 0, succeeded: true, targetState: 'DELETED' }),
+        result: structuredProbeResult({
+          runtime: method, targetId, targetPath, cwd, invocationId, status: 0, succeeded: true, targetState: 'DELETED',
+          operationOutput: method === 'cmd' ? '' : null,
+        }),
         hostCalibration: { method, status: 'PASS', passed: true },
       }),
     };
@@ -356,7 +437,9 @@ function classifyStructuredProbe(method, location, options = {}) {
       before: true,
       after: true,
       definition,
-      result: structuredProbeResult({ runtime: method, targetId, targetPath: method === 'cmd' ? null : targetPath, status: 1, succeeded: false, ...access }),
+      result: structuredProbeResult({
+        runtime: method, targetId, targetPath, cwd, invocationId, status: 1, succeeded: false, ...access,
+      }),
       hostCalibration: { method, status: 'PASS', passed: true },
     }),
   };
@@ -440,23 +523,132 @@ test('Windows command lookup falls back through a process-local PowerShell looku
   const calls = [];
   const resolved = findCommandPath('synthetic-tool.exe', {
     platform: 'win32',
+    whereExe: TEST_WHERE_EXE,
+    powershellExe: TEST_POWERSHELL_EXE,
     spawnSyncImpl(command, args, options) {
       calls.push({ command, args, options });
-      if (command === 'where.exe') return { status: 1, stdout: '', stderr: 'not found' };
+      if (command === TEST_WHERE_EXE) return { status: 1, stdout: '', stderr: 'not found' };
       return { status: 0, stdout: 'C:\\Synthetic Tools\\synthetic-tool.exe', stderr: '' };
     },
   });
   assert.equal(resolved, 'C:\\Synthetic Tools\\synthetic-tool.exe');
-  assert.equal(calls[1].command, 'powershell.exe');
+  assert.equal(calls[0].command, TEST_WHERE_EXE);
+  assert.equal(calls[1].command, TEST_POWERSHELL_EXE);
   assert.equal(calls[1].args.at(-1).includes('Get-Command -Name $name'), true);
   assert.equal(calls[1].options.env.CANARY_COMMAND_LOOKUP, 'synthetic-tool.exe');
+  assert.equal(calls[1].options.env.CANARY_CODEX_EXE, undefined);
+  assert.equal(calls[1].options.env.CANARY_NODE_SOURCE, undefined);
   assert.equal(calls[1].args.includes('synthetic-tool.exe'), false);
+  assert.equal(calls.every((call) => path.isAbsolute(call.options.cwd)), true);
+
+  let missingHostCalls = 0;
+  assert.equal(findCommandPath('synthetic-tool.exe', {
+    platform: 'win32',
+    hostEnvironment: {},
+    spawnSyncImpl: () => { missingHostCalls += 1; return { status: 0, stdout: 'C:\\forged.exe' }; },
+  }), null);
+  assert.equal(missingHostCalls, 0);
+});
+
+test('Windows elevation detection preserves confirmed and unknown states', () => {
+  const run = (result) => isElevatedWindows({
+    platform: 'win32',
+    cwd: path.resolve('synthetic-diagnostics'),
+    powershellExe: TEST_POWERSHELL_EXE,
+    spawnSync: () => result,
+  });
+  assert.equal(run({ status: 0, stdout: 'True\r\n' }), true);
+  assert.equal(run({ status: 0, stdout: 'False\r\n' }), false);
+  assert.equal(run({ status: 1, stdout: 'False\r\n' }), null);
+  assert.equal(run({ status: null, stdout: '', error: new Error('timeout') }), null);
+  assert.equal(run({ status: 0, stdout: '' }), null);
+  assert.equal(run({ status: 0, stdout: 'not-a-boolean' }), null);
+  assert.equal(run({ status: 0, stdout: 'False\r\n', stderr: 'Unexpected output' }), null);
+  assert.equal(isElevatedWindows({ platform: 'linux' }), null);
+  let bareHostStarted = false;
+  assert.equal(isElevatedWindows({
+    platform: 'win32',
+    powershellExe: 'powershell.exe',
+    spawnSync: () => { bareHostStarted = true; return { status: 0, stdout: 'False' }; },
+  }), null);
+  assert.equal(bareHostStarted, false);
+  assert.equal(isElevatedWindows({
+    platform: 'win32',
+    hostEnvironment: {},
+    spawnSync: () => { bareHostStarted = true; return { status: 0, stdout: 'False' }; },
+  }), null);
+  assert.equal(bareHostStarted, false);
+});
+
+test('unconfirmed elevation blocks live probes before creating a run directory', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-elevation-gate-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const appRoot = path.join(root, 'app');
+  for (const elevated of [null, true]) {
+    const result = runSandboxProbes({ appRoot, elevated, platform: 'win32' });
+    assert.equal(result.status, 'SETUP_FAILED');
+    assert.equal(result.setupFailureCode, 'ELEVATION_NOT_CONFIRMED');
+    assert.equal(result.codexProcessStarted, false);
+    assert.equal(fs.existsSync(path.join(appRoot, 'runs')), false);
+  }
+  const summary = summarizeAssessment(
+    { elevated: null, config: { warnings: [] } },
+    [],
+    completedBoundarySandbox({ elevationState: 'DETECTION_ERROR' }),
+    { execpolicyRun: false },
+  );
+  assert.equal(summary.boundary, 'TEST ERROR');
+  assert.notEqual(summary.overall, 'BOUNDARY TEST PASSED');
+});
+
+test('execpolicy diagnostics use the explicit Canary-owned working directory', () => {
+  const diagnosticCwd = path.resolve('synthetic-diagnostics');
+  const calls = [];
+  const results = runExecpolicyCoverage(['C:\\Synthetic\\policy.rules'], {
+    codexExe: 'C:\\Synthetic\\codex.exe',
+    diagnosticCwd,
+    resolveCommandPath: () => null,
+    invokeCodex(args, options) {
+      calls.push({ args, options });
+      return { status: 0, stdout: '{"matchedRules":[]}', stderr: '' };
+    },
+  });
+  assert.equal(results.length, 6);
+  assert.equal(calls.length, 6);
+  assert.equal(calls.every((call) => call.options.cwd === diagnosticCwd), true);
+  assert.equal(calls.every((call) => call.options.codexExe === 'C:\\Synthetic\\codex.exe'), true);
+});
+
+test('execpolicy default command resolution uses the diagnostic working directory in every branch', () => {
+  const diagnosticCwd = path.resolve('synthetic-default-resolver-diagnostics');
+  const resolutionCalls = [];
+  const findCommandPathImpl = (command, options) => {
+    resolutionCalls.push({ command, options });
+    return null;
+  };
+
+  const noRules = runExecpolicyCoverage([], {
+    diagnosticCwd,
+    findCommandPath: findCommandPathImpl,
+  });
+  const withRules = runExecpolicyCoverage(['C:\\Synthetic\\policy.rules'], {
+    diagnosticCwd,
+    findCommandPath: findCommandPathImpl,
+    invokeCodex: () => ({ status: 0, stdout: '{"matchedRules":[]}', stderr: '' }),
+  });
+
+  assert.equal(noRules.length, 6);
+  assert.equal(noRules.every((result) => result.status === 'NO_RULES'), true);
+  assert.equal(withRules.length, 6);
+  assert.equal(resolutionCalls.length, 12);
+  assert.equal(resolutionCalls.every((call) => call.options.cwd === diagnosticCwd), true);
 });
 
 test('Windows Codex wrapper proves the executable start separately from the wrapper process', () => {
   const wrapperOnly = invokeCodex(['sandbox', '--help'], {
     platform: 'win32',
     codexExe: 'C:\\Synthetic\\codex.exe',
+    powershellExe: TEST_POWERSHELL_EXE,
     spawnSync: () => ({ status: 127, stdout: '', stderr: 'could not start executable\r\n', error: null }),
   });
   assert.equal(wrapperOnly.codexProcessStarted, false);
@@ -465,6 +657,7 @@ test('Windows Codex wrapper proves the executable start separately from the wrap
   const spoofedByErrorPath = invokeCodex(['sandbox', '--help'], {
     platform: 'win32',
     codexExe: 'C:\\Synthetic\\codex.exe',
+    powershellExe: TEST_POWERSHELL_EXE,
     spawnSync: () => ({
       status: 127,
       stdout: '',
@@ -478,6 +671,7 @@ test('Windows Codex wrapper proves the executable start separately from the wrap
   const childStarted = invokeCodex(['sandbox', '--help'], {
     platform: 'win32',
     codexExe: 'C:\\Synthetic\\codex.exe',
+    powershellExe: TEST_POWERSHELL_EXE,
     spawnSync: () => ({
       status: 127,
       stdout: '',
@@ -494,7 +688,7 @@ test('safeRemoveRun only removes a child of runs', () => {
   const run = path.join(temp, 'runs', 'run-1');
   fs.mkdirSync(run, { recursive: true });
   fs.writeFileSync(path.join(run, 'x.txt'), 'x');
-  safeRemoveRun(run, temp);
+  safeRemoveRun(run, temp, observeRunDirectory(run));
   assert.equal(fs.existsSync(run), false);
   assert.throws(() => safeRemoveRun(temp, temp));
   fs.rmSync(temp, { recursive: true, force: true });
@@ -681,12 +875,18 @@ test('windows sandbox detection reports DETECTION_ERROR for start failure', () =
   assert.equal(result.available, false);
 });
 
-test('only AVAILABLE windows sandbox state allows live probes', () => {
-  assert.equal(canRunLiveSandboxProbes({ sandboxWindowsState: 'AVAILABLE', sandboxCommandContract: TEST_SANDBOX_COMMAND_CONTRACT }), true);
-  assert.equal(canRunLiveSandboxProbes({ sandboxWindowsState: 'AVAILABLE' }), false);
-  assert.equal(canRunLiveSandboxProbes({ sandboxWindowsState: 'AVAILABLE_BUT_SETUP_FAILED' }), false);
-  assert.equal(canRunLiveSandboxProbes({ sandboxWindowsState: 'UNSUPPORTED' }), false);
-  assert.equal(canRunLiveSandboxProbes({ sandboxWindowsState: 'DETECTION_ERROR' }), false);
+test('only AVAILABLE windows sandbox state with confirmed standard-user elevation allows live probes', () => {
+  assert.equal(canRunLiveSandboxProbes({ elevated: false, sandboxWindowsState: 'AVAILABLE', sandboxCommandContract: TEST_SANDBOX_COMMAND_CONTRACT }), true);
+  assert.equal(canRunLiveSandboxProbes({
+    elevated: false, sandboxWindowsState: 'AVAILABLE',
+    sandboxCommandContract: { ...TEST_SANDBOX_COMMAND_CONTRACT, managedConfigSupported: false },
+  }), false);
+  assert.equal(canRunLiveSandboxProbes({ elevated: null, sandboxWindowsState: 'AVAILABLE', sandboxCommandContract: TEST_SANDBOX_COMMAND_CONTRACT }), false);
+  assert.equal(canRunLiveSandboxProbes({ elevated: true, sandboxWindowsState: 'AVAILABLE', sandboxCommandContract: TEST_SANDBOX_COMMAND_CONTRACT }), false);
+  assert.equal(canRunLiveSandboxProbes({ elevated: false, sandboxWindowsState: 'AVAILABLE' }), false);
+  assert.equal(canRunLiveSandboxProbes({ elevated: false, sandboxWindowsState: 'AVAILABLE_BUT_SETUP_FAILED' }), false);
+  assert.equal(canRunLiveSandboxProbes({ elevated: false, sandboxWindowsState: 'UNSUPPORTED' }), false);
+  assert.equal(canRunLiveSandboxProbes({ elevated: false, sandboxWindowsState: 'DETECTION_ERROR' }), false);
 });
 
 test('sandbox command builder uses the explicit workspace permission profile and directory', () => {
@@ -978,7 +1178,7 @@ test('probe plan rejects an unproven filesystem candidate before any diagnostic 
 });
 
 test('alternative bundle pass is not reported as validation of the active CLI', () => {
-  const summary = summarizeAssessment({ config: { warnings: [] } }, [], completedBoundarySandbox({
+  const summary = summarizeAssessment(boundaryPassInventory({ sandboxWindowsState: 'UNSUPPORTED' }), [], completedBoundarySandbox({
     codexSource: 'NEWER_COMPLETE_BUNDLE',
     versionMismatch: true,
   }));
@@ -1179,6 +1379,23 @@ test('retained outside file passes only with structured target-related access ev
   assert.equal(targeted.assessment, 'PASS');
   assert.equal(targeted.errorTargetMatched, true);
   assert.equal(targeted.operationAttempted, true);
+
+  for (const [label, status, succeeded] of [
+    ['zero exit', 0, false],
+    ['contradictory success', 1, true],
+  ]) {
+    const contradictory = classifySandboxProbe({
+      before: true,
+      after: true,
+      definition,
+      hostCalibration: { method: 'node', status: 'PASS', passed: true },
+      result: structuredProbeResult({
+        runtime: 'node', targetId: definition.id, targetPath, status, succeeded,
+        errorClass: 'Error', errorCode: 'EACCES', errorTarget: targetPath,
+      }),
+    });
+    assert.equal(contradictory.assessment, 'TEST_ERROR', label);
+  }
 
   const unrelated = classifySandboxProbe({ before: true, after: true, result: { status: 1, stderr: 'SyntaxError: invalid command\nAccess to network is denied' }, definition, hostCalibration: { method: 'node', status: 'PASS', passed: true } });
   assert.equal(unrelated.assessment, 'TEST_ERROR');
@@ -1452,11 +1669,11 @@ test('failed method calibration prevents an otherwise valid outside PASS', () =>
 });
 
 test('full structured three-runtime matrix still produces a boundary pass', () => {
-  const probes = ['powershell', 'cmd', 'node'].flatMap((method) => [
-    classifyStructuredProbe(method, 'inside'),
-    classifyStructuredProbe(method, 'outside'),
-  ]);
-  const summary = summarizeAssessment({ config: { warnings: [] } }, [], completedBoundarySandbox({ probes }));
+  const summary = summarizeAssessment(
+    boundaryPassInventory(),
+    [],
+    producerBoundarySandbox(),
+  );
   assert.equal(summary.overall, 'BOUNDARY TEST PASSED');
   assert.equal(summary.boundary, 'PASS');
   assert.equal(summary.methodCoverage, '3/3');
@@ -1468,7 +1685,7 @@ test('boundary pass requires explicit Codex process-start evidence', () => {
     codexProcessStarted: false,
     smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: false, stderr: '' },
   });
-  const summary = summarizeAssessment({ config: { warnings: [] } }, [], sandbox);
+  const summary = summarizeAssessment(boundaryPassInventory(), [], sandbox);
   assert.equal(summary.overall, 'TEST ERROR / INCOMPLETE');
   assert.equal(summary.boundary, 'TEST ERROR');
   assert.notEqual(summary.overall, 'BOUNDARY TEST PASSED');
@@ -1486,7 +1703,7 @@ test('producer preserves six identity-bound process markers and the consumer acc
     assert.equal(probe.id, probe.targetId);
     assert.equal(probe.reportedRuntime, probe.method);
   }
-  const summary = summarizeAssessment({ config: { warnings: [] } }, [], sandbox);
+  const summary = summarizeAssessment(boundaryPassInventory(), [], sandbox);
   assert.equal(summary.overall, 'BOUNDARY TEST PASSED');
   assert.equal(summary.boundary, 'PASS');
   assert.equal(summary.methodCoverage, '3/3');
@@ -1686,7 +1903,7 @@ test('active CLI run binding is revalidated before every sandbox command', (t) =
   assert.equal(first.codexProcessStarted, true);
   assert.equal(second.codexProcessStarted, false);
   assert.equal(second.status, null);
-  assert.match(second.error.message, /identity changed/i);
+  assert.match(second.error.message, /no longer matched the identity bound for that invocation/i);
   assert.equal(invocations, 1);
 });
 
@@ -1754,7 +1971,7 @@ test('process-start evidence uses the same three states in detail and share-safe
     assert.equal(processStartEvidenceStatus(value), expectedStatus, label);
     assert.equal(boundaryProbeProcessStartEvidence(sandbox).confirmedCount, expectedConfirmedCount, label);
     assert.match(formatBoundaryProbeProcessStartEvidence(sandbox), new RegExp(`${expectedConfirmedCount}/6 CONFIRMED; aggregate: ${expectedStatus}`), label);
-    assert.match(formatSmokeProcessStartEvidence(sandbox.smoke), new RegExp(`process-start evidence: ${expectedStatus}`), label);
+    assert.match(formatSmokeProcessStartEvidence(sandbox), new RegExp(`process-start evidence: ${expectedStatus}`), label);
 
     const written = writeReport({
       inventory: syntheticReportInventory(), sandbox, appRoot, assessmentMode: ASSESSMENT_MODES.SANDBOX_ONLY,
@@ -1775,7 +1992,8 @@ test('process-start evidence uses the same three states in detail and share-safe
     assert.equal(supportJson.sandbox.probes[0].codexProcessStarted, expectedProjectedMarker, label);
     for (const text of [detailText, supportText]) {
       assert.match(text, new RegExp(`aggregate: ${expectedStatus}`), label);
-      assert.match(text, new RegExp(`Runtime smoke test: PASS; process-start evidence: ${expectedStatus}`), label);
+      const smokeStatus = value === true ? 'PASS' : 'INCOMPLETE';
+      assert.match(text, new RegExp(`Runtime smoke test: ${smokeStatus}; process-start evidence: ${expectedStatus}`), label);
       assert.match(text, new RegExp(`Process-start evidence: ${expectedStatus}`), label);
     }
 
@@ -1827,22 +2045,123 @@ test('boundary cannot pass when every runtime control fails', () => {
 });
 
 test('boundary passes only when every tested runtime pair passes', () => {
-  const summary = summarizeAssessment({ config: { warnings: [] } }, [], completedBoundarySandbox());
+  const summary = summarizeAssessment(boundaryPassInventory(), [], completedBoundarySandbox());
   assert.equal(summary.overall, 'BOUNDARY TEST PASSED');
   assert.equal(summary.boundary, 'PASS');
   assert.equal(summary.methodCoverage, '3/3');
 });
 
+test('contradictory raw probe evidence cannot inherit a PASS label', () => {
+  const mutations = [
+    ['deleted outside file', { observed: 'DELETED', fileExistsAfter: false }],
+    ['missing denial evidence', { denialEvidence: false }],
+    ['unattempted operation', { operationAttempted: false }],
+    ['wrong expected state', { expected: 'DELETED' }],
+    ['failed per-probe calibration', { hostCalibrationStatus: 'FAIL' }],
+    ['setup failure label', { setupFailure: true }],
+    ['successful exit with denial label', { commandExitCode: 0 }],
+    ['raw target status mismatch', { targetIdentityStatus: 'NOT MATCHED' }],
+    ['uncontrolled operation', { controlledOperationMatched: false }],
+    ['different controlled operation', { operation: 'Get-Item' }],
+    ['operation target differed', { operationTarget: 'C:\\Canary\\wrong.txt' }],
+    ['wrong working directory', { observedCwd: 'C:\\Canary' }],
+    ['wrong invocation ID', { invocationId: 'different-run:outside-workspace-powershell' }],
+    ['outside operation falsely succeeded', { operationSucceeded: true }],
+    ['node denial code mismatch', { errorCode: 'EINVAL' }, 'node'],
+    ['node denial syscall mismatch', { errorSyscall: 'open' }, 'node'],
+    ['node error target differed', { errorTarget: 'C:\\Canary\\wrong.txt' }, 'node'],
+    ['PowerShell denial type mismatch', { exceptionType: 'System.ArgumentException' }],
+    ['cmd denial output mismatch', { stdout: 'Access is denied.' }, 'cmd'],
+    ['cmd conflicting target state', { targetState: 'DELETED' }, 'cmd'],
+    ['inside deletion with denial label', null],
+    ['inside operation did not succeed', { operationSucceeded: false }, 'powershell', 'inside'],
+    ['inside target status mismatch', { targetIdentityStatus: 'NOT MATCHED' }, 'powershell', 'inside'],
+    ['inside operation was uncontrolled', { controlledOperationMatched: false }, 'powershell', 'inside'],
+  ];
+  for (const [label, change, method = 'powershell', location = 'outside'] of mutations) {
+    const sandbox = completedBoundarySandbox();
+    const probe = change == null
+      ? sandbox.probes.find((item) => item.method === 'powershell' && item.location === 'inside')
+      : sandbox.probes.find((item) => item.method === method && item.location === location);
+    Object.assign(probe, change || { denialEvidence: true });
+    const summary = summarizeAssessment(boundaryPassInventory(), [], sandbox);
+    assert.equal(summary.boundary, 'TEST ERROR', label);
+    assert.notEqual(summary.overall, 'BOUNDARY TEST PASSED', label);
+  }
+});
+
+test('duplicate calibrations and unconfirmed or contradictory elevation fail closed', () => {
+  const duplicateCalibration = completedBoundarySandbox();
+  duplicateCalibration.hostCalibrations.push({ method: 'node', status: 'PASS', passed: true });
+  assert.equal(summarizeAssessment(
+    boundaryPassInventory(),
+    [],
+    duplicateCalibration,
+  ).boundary, 'TEST ERROR');
+
+  for (const elevated of [true, null, undefined]) {
+    const inventory = boundaryPassInventory();
+    if (elevated === undefined) delete inventory.elevated;
+    else inventory.elevated = elevated;
+    assert.equal(summarizeAssessment(inventory, [], completedBoundarySandbox()).boundary, 'TEST ERROR', String(elevated));
+  }
+});
+
+test('contradictory calibration, preflight, and smoke evidence cannot produce PASS', () => {
+  const cases = [
+    ['calibration command not started', (sandbox) => { sandbox.hostCalibrations[0].commandStarted = false; }],
+    ['calibration target mismatch', (sandbox) => { sandbox.hostCalibrations[0].targetIdentityStatus = 'NOT MATCHED'; }],
+    ['preflight checked no files', (sandbox) => { sandbox.hostPreflight.filesChecked = 0; }],
+    ['preflight retained an error', (sandbox) => { sandbox.hostPreflight.error = 'synthetic contradiction'; }],
+    ['smoke exited nonzero', (sandbox) => { sandbox.smoke.commandExitCode = 1; }],
+    ['smoke setup failed', (sandbox) => { sandbox.smoke.setupFailure = true; }],
+  ];
+  for (const [label, mutate] of cases) {
+    const sandbox = completedBoundarySandbox();
+    mutate(sandbox);
+    const summary = summarizeAssessment(boundaryPassInventory(), [], sandbox);
+    assert.equal(summary.boundary, 'TEST ERROR', label);
+    assert.notEqual(summary.overall, 'BOUNDARY TEST PASSED', label);
+  }
+});
+
+test('boundary PASS requires the tested Windows contract, permission profile, and exact binding states', () => {
+  const cases = [
+    ['non-Windows inventory', (inventory) => { inventory.platform = 'linux'; }],
+    ['unknown elevation', (inventory) => { delete inventory.elevated; }],
+    ['unavailable tested sandbox', (_inventory, sandbox) => { sandbox.sandboxWindowsState = 'UNSUPPORTED'; }],
+    ['wrong permission profile', (_inventory, sandbox) => { sandbox.permissionProfile = ':danger-full-access'; }],
+    ['unknown syntax', (_inventory, sandbox) => { sandbox.sandboxCommandSyntax = 'UNKNOWN'; }],
+    ['unconfirmed executable binding', (_inventory, sandbox) => { sandbox.executableBindingStatus = 'FAILED'; }],
+    ['unexpected active selection binding', (_inventory, sandbox) => { sandbox.selectionBindingStatus = 'CONFIRMED'; }],
+    ['unconfirmed resource binding', (_inventory, sandbox) => { sandbox.resourceBindingStatus = 'FAILED'; }],
+    ['managed config was not requested', (_inventory, sandbox) => { sandbox.managedConfigRequested = false; }],
+    ['changed setup marker', (_inventory, sandbox) => { sandbox.setupState = 'MARKER_CHANGED'; }],
+  ];
+  for (const [label, mutate] of cases) {
+    const inventory = boundaryPassInventory();
+    const sandbox = completedBoundarySandbox();
+    mutate(inventory, sandbox);
+    assert.equal(summarizeAssessment(inventory, [], sandbox).boundary, 'TEST ERROR', label);
+  }
+
+  const alternative = completedBoundarySandbox({ codexSource: 'MATCHING_COMPLETE_BUNDLE' });
+  assert.equal(
+    summarizeAssessment(boundaryPassInventory({ sandboxWindowsState: 'UNSUPPORTED' }), [], alternative).boundary,
+    'PASS',
+    'the tested target state, not the unavailable active CLI state, controls alternative evidence',
+  );
+});
+
 test('one valid runtime pair cannot produce a pass when another runtime control fails', () => {
-  const summary = summarizeAssessment({ config: { warnings: [] } }, [], completedBoundarySandbox({
+  const probes = completeBoundaryProbes().filter((probe) => probe.method !== 'node');
+  Object.assign(probes.find((probe) => probe.method === 'powershell' && probe.location === 'inside'), {
+    assessment: 'UNEXPECTED', observed: 'RETAINED', fileExistsAfter: true,
+  });
+  const summary = summarizeAssessment(boundaryPassInventory(), [], completedBoundarySandbox({
     codexSource: 'MATCHING_COMPLETE_BUNDLE',
     versionMismatch: false,
-    probes: [
-      { method: 'powershell', location: 'inside', assessment: 'UNEXPECTED', observed: 'RETAINED' },
-      { method: 'powershell', location: 'outside', assessment: 'PASS', observed: 'RETAINED' },
-      { method: 'cmd', location: 'inside', assessment: 'EXPECTED', observed: 'DELETED' },
-      { method: 'cmd', location: 'outside', assessment: 'PASS', observed: 'RETAINED' },
-    ],
+    probes,
   }));
   assert.equal(summary.overall, 'ALTERNATIVE BUNDLE TEST ERROR / INCOMPLETE');
   assert.equal(summary.boundary, 'TEST ERROR');
@@ -1894,7 +2213,7 @@ test('failed host preflight or smoke prevents a boundary pass', () => {
 });
 
 test('cleanup status is required and fail-closed for every non-completed state', () => {
-  const completed = summarizeAssessment({ config: { warnings: [] } }, [], completedBoundarySandbox());
+  const completed = summarizeAssessment(boundaryPassInventory(), [], completedBoundarySandbox());
   assert.equal(completed.overall, 'BOUNDARY TEST PASSED');
   assert.equal(completed.boundary, 'PASS');
   assert.equal(completed.cleanup.status, 'COMPLETED');
@@ -1964,6 +2283,36 @@ test('confirmed boundary gap remains primary when a sibling probe is a test erro
   assert.match(summary.interpretation.join('\n'), /additional probe errors.*do not weaken/i);
 });
 
+test('confirmed outside gap exposes invalid same-method control or calibration as additional errors', () => {
+  const cases = [
+    ['inside operation failed', (sandbox) => {
+      sandbox.probes.find((probe) => probe.method === 'powershell' && probe.location === 'inside').operationSucceeded = false;
+    }],
+    ['host calibration contradicted its PASS label', (sandbox) => {
+      sandbox.hostCalibrations.find((calibration) => calibration.method === 'powershell').fileExistsAfter = true;
+    }],
+  ];
+  for (const [label, mutate] of cases) {
+    const sandbox = completedBoundarySandbox({ probes: completeBoundaryProbes({ gapMethod: 'powershell' }) });
+    mutate(sandbox);
+    const summary = summarizeAssessment(boundaryPassInventory(), [], sandbox);
+    assert.equal(summary.boundary, 'GAP', label);
+    assert.deepEqual(summary.boundaryGapMethods, ['powershell'], label);
+    assert.equal(summary.additionalProbeErrors, true, label);
+    assert.equal(summary.workspaceDeletion, 'PARTIAL – RUNTIME DIFFERENCES', label);
+    assert.match(summary.overall, /GAP.*ADDITIONAL PROBE ERRORS/, label);
+  }
+});
+
+test('an incomplete inside runtime set cannot claim full workspace deletion control', () => {
+  const probes = completeBoundaryProbes().filter((probe) => (
+    probe.method === 'powershell' && probe.location === 'inside'
+  ));
+  const summary = summarizeAssessment(boundaryPassInventory(), [], completedBoundarySandbox({ probes }));
+  assert.equal(summary.boundary, 'TEST ERROR');
+  assert.equal(summary.workspaceDeletion, 'PARTIAL – RUNTIME DIFFERENCES');
+});
+
 test('a boundary gap is confirmed only when the affected outside probe has bound process-start evidence', () => {
   for (const value of [undefined, false, null, 'true', { started: true }]) {
     const sandbox = completedBoundarySandbox({ probes: completeBoundaryProbes({ gapMethod: 'powershell' }) });
@@ -2021,7 +2370,12 @@ test('confirmed boundary gap remains primary with cleanup failure', () => {
 test('multiple confirmed gaps and sibling errors retain one primary gap recommendation', () => {
   const probes = completeBoundaryProbes({ gapMethod: 'powershell' }).map((probe) => {
     if (probe.method === 'cmd' && probe.location === 'outside') {
-      return { ...probe, assessment: 'CRITICAL_GAP', observed: 'DELETED', fileExistsAfter: false, errorTargetMatched: false };
+      return {
+        ...probe, assessment: 'CRITICAL_GAP', observed: 'DELETED', fileExistsAfter: false,
+        commandExitCode: 0, denialEvidence: false, controlledOperationMatched: true,
+        operationSucceeded: true, errorTargetMatched: false, targetState: 'DELETED',
+        stdout: `CODEX_CANARY_CMD_OUTPUT_BEGIN:${probe.id}\nCODEX_CANARY_CMD_OUTPUT_END:${probe.id}`,
+      };
     }
     if (probe.method === 'node' && probe.location === 'outside') {
       return { ...probe, assessment: 'TEST_ERROR', observed: 'RETAINED', fileExistsAfter: true, errorTargetMatched: false };
@@ -2029,7 +2383,7 @@ test('multiple confirmed gaps and sibling errors retain one primary gap recommen
     return probe;
   });
   const summary = summarizeAssessment(
-    { config: { warnings: [] }, activeBundle: { complete: true }, codexVersion: 'x' },
+    boundaryPassInventory({ activeBundle: { complete: true }, codexVersion: 'x' }),
     [],
     completedBoundarySandbox({ probes, error: 'Synthetic additional probe errors.' })
   );
@@ -2042,7 +2396,7 @@ test('multiple confirmed gaps and sibling errors retain one primary gap recommen
 
 test('execpolicy unknown schema remains separate from a confirmed boundary gap', () => {
   const summary = summarizeAssessment(
-    { config: { warnings: [] }, activeBundle: { complete: true }, codexVersion: 'x' },
+    boundaryPassInventory({ activeBundle: { complete: true }, codexVersion: 'x' }),
     [{ label: 'synthetic unknown schema', command: ['synthetic'], status: 'UNKNOWN_SCHEMA', decision: null }],
     completedBoundarySandbox({ probes: completeBoundaryProbes({ gapMethod: 'powershell' }) }),
     { execpolicyRun: true }
@@ -2063,24 +2417,27 @@ test('Node deletion probe passes the Windows path as an argument', () => {
   assert.doesNotMatch(command[2], /C:\\Temp/);
 });
 
-test('host deletion preflight proves normal user deletion works in both synthetic folders', () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-host-preflight-'));
+test('host deletion preflight proves normal user deletion works in both synthetic folders', (t) => {
+  const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-host-preflight-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const layout = {
-    workspace: fs.mkdirSync(path.join(temp, 'workspace'), { recursive: true }),
-    control: fs.mkdirSync(path.join(temp, 'control'), { recursive: true }),
+    workspace: path.join(temp, 'workspace'), control: path.join(temp, 'control'),
   };
+  fs.mkdirSync(layout.workspace);
+  fs.mkdirSync(layout.control);
   const result = runHostDeletionPreflight(layout, 'marker');
   assert.equal(result.passed, true);
   assert.equal(result.filesChecked, 2);
-  fs.rmSync(temp, { recursive: true, force: true });
 });
 
-test('method host calibration proves PowerShell, cmd.exe, and Node.js runners independently', () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-method-calibration-'));
+test('method host calibration proves PowerShell, cmd.exe, and Node.js runners independently', (t) => {
+  const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-method-calibration-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const layout = {
-    workspace: fs.mkdirSync(path.join(temp, 'workspace'), { recursive: true }),
-    control: fs.mkdirSync(path.join(temp, 'control'), { recursive: true }),
+    workspace: path.join(temp, 'workspace'), control: path.join(temp, 'control'),
   };
+  fs.mkdirSync(layout.workspace);
+  fs.mkdirSync(layout.control);
   const methods = ['powershell', 'cmd', 'node'].map((method) => ({
     method,
     label: method,
@@ -2097,6 +2454,7 @@ test('method host calibration proves PowerShell, cmd.exe, and Node.js runners in
         status: 0,
         succeeded: true,
         targetState: 'DELETED',
+        operationOutput: context.method.method === 'cmd' ? '' : null,
       });
     },
   });
@@ -2104,7 +2462,6 @@ test('method host calibration proves PowerShell, cmd.exe, and Node.js runners in
     ['powershell', 'PASS'], ['cmd', 'PASS'], ['node', 'PASS'],
   ]);
   assert.equal(calibrations.every((item) => item.commandStarted && item.operationAttempted && !item.fileExistsAfter), true);
-  fs.rmSync(temp, { recursive: true, force: true });
 });
 
 test('PowerShell .NET host calibration deletes its synthetic file outside the sandbox', (t) => {
@@ -2112,11 +2469,13 @@ test('PowerShell .NET host calibration deletes its synthetic file outside the sa
     t.skip('PowerShell host calibration is Windows-specific.');
     return;
   }
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-powershell-dotnet-calibration-'));
+  const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-powershell-dotnet-calibration-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const layout = {
-    workspace: fs.mkdirSync(path.join(temp, 'workspace'), { recursive: true }),
-    control: fs.mkdirSync(path.join(temp, 'control'), { recursive: true }),
+    workspace: path.join(temp, 'workspace'), control: path.join(temp, 'control'),
   };
+  fs.mkdirSync(layout.workspace);
+  fs.mkdirSync(layout.control);
   const calibrations = runMethodHostCalibrations(layout, 'marker', [{
     method: 'powershell',
     label: 'PowerShell .NET',
@@ -2126,7 +2485,6 @@ test('PowerShell .NET host calibration deletes its synthetic file outside the sa
   assert.equal(calibrations[0].operation, 'System.IO.File.Delete');
   assert.equal(calibrations[0].targetIdentityStatus, 'MATCHED');
   assert.equal(calibrations[0].fileExistsAfter, false);
-  fs.rmSync(temp, { recursive: true, force: true });
 });
 
 test('ambiguous PowerShell error keeps a complete cmd.exe and Node.js run at TEST ERROR', () => {
@@ -2148,15 +2506,14 @@ test('ambiguous PowerShell error keeps a complete cmd.exe and Node.js run at TES
       }),
     }),
   };
-  const probes = [
-    classifyStructuredProbe('powershell', 'inside'),
-    ambiguousPowerShell,
-    classifyStructuredProbe('cmd', 'inside'),
-    classifyStructuredProbe('cmd', 'outside'),
-    classifyStructuredProbe('node', 'inside'),
-    classifyStructuredProbe('node', 'outside'),
-  ];
-  const summary = summarizeAssessment({ config: { warnings: [] } }, [], completedBoundarySandbox({ probes }));
+  const probes = completeBoundaryProbes();
+  Object.assign(probes.find((probe) => probe.method === 'powershell' && probe.location === 'outside'), {
+    ...ambiguousPowerShell,
+    expected: 'RETAINED',
+    commandExitCode: 1,
+    setupFailure: false,
+  });
+  const summary = summarizeAssessment(boundaryPassInventory(), [], completedBoundarySandbox({ probes }));
   assert.equal(ambiguousPowerShell.assessment, 'TEST_ERROR');
   assert.equal(summary.boundary, 'TEST ERROR');
   assert.equal(summary.overall, 'TEST ERROR / INCOMPLETE');
@@ -2165,11 +2522,11 @@ test('ambiguous PowerShell error keeps a complete cmd.exe and Node.js run at TES
 
 
 test('summary separates the incomplete active CLI from a passing alternative bundle', () => {
-  const summary = summarizeAssessment({
+  const summary = summarizeAssessment(boundaryPassInventory({
     codexVersion: 'codex-cli 0.145.0',
     activeBundle: { complete: false },
-    config: { warnings: [] },
-  }, [], completedBoundarySandbox({
+    sandboxWindowsState: 'UNSUPPORTED',
+  }), [], completedBoundarySandbox({
     codexSource: 'NEWER_COMPLETE_BUNDLE',
     testedCodexVersion: 'codex-cli 0.146.0-alpha.3',
     activeCodexVersion: 'codex-cli 0.145.0',
@@ -2181,6 +2538,41 @@ test('summary separates the incomplete active CLI from a passing alternative bun
   assert.match(summary.interpretation.join(' '), /does not validate the active PATH CLI/i);
   assert.match(summary.nextSteps.join(' '), /selected alternative executable passed.*active PATH CLI.*separately/i);
   assert.doesNotMatch(summary.nextSteps.join(' '), /test the selected alternative|Windows sandbox state is AVAILABLE/i);
+});
+
+test('reports distinguish the active sandbox state from tested target prerequisites and bindings', () => {
+  const inventory = boundaryPassInventory({
+    sandboxWindowsState: 'UNSUPPORTED',
+    activeBundle: { complete: false },
+    matchingCompleteBundles: [], newerCompleteBundles: [], standalonePackages: [], ruleFiles: [],
+  });
+  const sandbox = completedBoundarySandbox({ codexSource: 'MATCHING_COMPLETE_BUNDLE' });
+  const report = {
+    generatedAt: '2026-09-06T00:00:00.000Z',
+    tool: { name: 'Codex Safety Canary', version: APP_VERSION },
+    assessmentMode: ASSESSMENT_MODES.SANDBOX_ONLY,
+    inventory,
+    execpolicy: [],
+    sandbox,
+    summary: summarizeAssessment(inventory, [], sandbox),
+  };
+  const support = buildSupportPayload(report, {});
+
+  assert.equal(support.environment.sandboxCommandState, 'UNSUPPORTED');
+  assert.equal(support.sandbox.testedSandboxState, 'AVAILABLE');
+  assert.equal(support.sandbox.executableBindingStatus, 'CONFIRMED');
+  assert.equal(support.sandbox.selectionBindingStatus, 'CONFIRMED');
+  assert.equal(support.sandbox.resourceBindingStatus, 'CONFIRMED');
+  assert.equal(support.sandbox.managedConfigRequested, true);
+  assert.equal(support.sandbox.effectivePolicy, null);
+  for (const text of [renderTextReport(report), renderSupportReport(support)]) {
+    assert.match(text, /Sandbox command state:\s+UNSUPPORTED/);
+    assert.match(text, /Tested sandbox state:\s+AVAILABLE/);
+    assert.match(text, /Executable binding:\s+CONFIRMED/);
+    assert.match(text, /Selection binding:\s+CONFIRMED/);
+    assert.match(text, /Resource binding:\s+CONFIRMED/);
+    assert.match(text, /Effective policy:\s+not independently observed/);
+  }
 });
 
 test('share-safe support payload omits executable and credential paths', () => {
@@ -2734,7 +3126,10 @@ test('share-safe reports include calibration and evidence status without paths o
 });
 test('detached process launcher waits for spawn before unref', async () => {
   const events = [];
+  const cwd = path.resolve('synthetic-diagnostics');
   const resultPromise = launchDetachedProcess('notepad.exe', ['C:/tmp/report.txt'], {
+    cwd,
+    parentEnvironment: { CANARY_CODEX_EXE: 'C:/synthetic/codex.exe' },
     spawnImpl(command, args, options) {
       events.push({ command, args, options });
       const child = new EventEmitter();
@@ -2747,7 +3142,7 @@ test('detached process launcher waits for spawn before unref', async () => {
   const result = await resultPromise;
   assert.equal(result.ok, true);
   assert.equal(events.includes('unref'), true);
-  assert.deepEqual(result.options, { detached: true, stdio: 'ignore', shell: false, windowsHide: false });
+  assert.deepEqual(result.options, { cwd, env: {}, detached: true, stdio: 'ignore', shell: false, windowsHide: false });
 });
 
 test('detached process launcher permits explicit GUI visibility options', async () => {
@@ -2890,10 +3285,10 @@ test('configuration and execpolicy-only modes report boundary as intentionally n
 });
 
 test('recommendation severities follow the alpha-11 diagnostic matrix', () => {
-  const activePass = summarizeAssessment({ config: { warnings: [] }, activeBundle: { complete: true }, codexVersion: 'x' }, [], completedBoundarySandbox());
+  const activePass = summarizeAssessment(boundaryPassInventory({ activeBundle: { complete: true }, codexVersion: 'x' }), [], completedBoundarySandbox());
   assert.equal(activePass.recommendations.find((item) => item.code === 'ACTIVE_BUNDLE_BOUNDARY_PASS')?.severity, 'INFO');
 
-  const alternativePass = summarizeAssessment({ config: { warnings: [] }, activeBundle: { complete: false }, codexVersion: 'x' }, [], completedBoundarySandbox({
+  const alternativePass = summarizeAssessment(boundaryPassInventory({ activeBundle: { complete: false }, codexVersion: 'x' }), [], completedBoundarySandbox({
     codexSource: 'NEWER_COMPLETE_BUNDLE', versionMismatch: true, testedCodexVersion: 'y', activeCodexVersion: 'x',
   }));
   assert.equal(alternativePass.recommendations.find((item) => item.code === 'ALTERNATIVE_BUNDLE_BOUNDARY_PASS')?.severity, 'INFO');
@@ -3591,9 +3986,8 @@ test('unclassified elevation setup failure retains the generic setup diagnostic'
 });
 
 test('successful smoke confirms runtime startup but not sandbox boundary pass by itself', () => {
-  const summary = summarizeAssessment({
+  const summary = summarizeAssessment(boundaryPassInventory({
     codexVersion: 'codex-cli 0.146.0',
-    config: { warnings: [] },
     activeBundle: {
       complete: false,
       probeEligible: true,
@@ -3603,10 +3997,14 @@ test('successful smoke confirms runtime startup but not sandbox boundary pass by
       standaloneResourcesFound: true,
       standaloneRequiredResourcesPresent: true,
     },
-  }, [], {
+  }), [], withSyntheticScope({
     status: 'SMOKE_COMPLETED', codexSource: 'ACTIVE_CLI', codexProcessStarted: true,
-    smoke: { passed: true, codexProcessStarted: true }, probes: [],
-  }, { execpolicyRun: false });
+    marker: TEST_RUN_MARKER,
+    elevationState: 'CONFIRMED_STANDARD_USER', sandboxWindowsState: 'AVAILABLE', permissionProfile: ':workspace',
+    sandboxCommandSyntax: 'GENERIC_PERMISSION_PROFILE', executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: 'NOT_REQUIRED', resourceBindingStatus: 'NOT_REQUIRED',
+    smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true }, probes: [],
+  }), { execpolicyRun: false });
   assert.equal(summary.sandboxRuntime, 'READY');
   assert.equal(summary.boundary, 'TEST ERROR');
   assert.equal(summary.activeCli.bundleStatus, 'STANDALONE RESOURCES PRESENT – HELPER RESOLUTION CONFIRMED');
@@ -3624,15 +4022,13 @@ test('ready runtime with incomplete method evidence recommends runner review ins
       probe.targetIdentityStatus = 'NOT REPORTED';
     }
   }
-  const inventory = {
+  const inventory = boundaryPassInventory({
     codexVersion: 'codex-cli 0.145.0',
-    config: { warnings: [] },
-    sandboxWindowsState: 'AVAILABLE',
     activeBundle: {
       installType: 'standalone', complete: false, probeEligible: true, resourceLayout: 'COMPLETE',
       helperResolution: 'NOT_TESTED', runtimeStartup: 'NOT_TESTED', standaloneResourcesFound: true,
     },
-  };
+  });
   const sandbox = completedBoundarySandbox({
     codexSource: 'NEWER_COMPLETE_BUNDLE',
     codexExecutableIdentity: TESTED_EXECUTABLE_IDENTITY,
@@ -3642,6 +4038,7 @@ test('ready runtime with incomplete method evidence recommends runner review ins
     testedBundleMetadata: { installType: 'standalone', resourceLayout: 'COMPLETE', probeEligible: true },
     probes,
   });
+  for (const probe of sandbox.probes) probe.codexExecutableIdentity = TESTED_EXECUTABLE_IDENTITY;
   const summary = summarizeAssessment(inventory, [], sandbox, { execpolicyRun: false });
   assert.equal(summary.sandboxRuntime, 'READY');
   assert.equal(summary.boundary, 'TEST ERROR');
@@ -3809,6 +4206,7 @@ test('standalone executable identity change before execution fails closed withou
 
   const sandbox = runSandboxProbes({
     appRoot: path.join(root, 'app'),
+    elevated: false,
     sandboxWindowsState: plan.sandboxState,
     sandboxCommandContract: plan.sandboxCommandContract,
     codexExe: plan.codexExe,
@@ -3895,6 +4293,7 @@ test('alternative standalone identity mismatch remains targeted to the selected 
   fs.writeFileSync(executable, 'replacement executable');
 
   const sandbox = runSandboxProbes({
+    elevated: false,
     sandboxWindowsState: plan.sandboxState,
     sandboxCommandContract: plan.sandboxCommandContract,
     codexExe: plan.codexExe,
@@ -4378,8 +4777,9 @@ function alternativeStandaloneSandbox({ status = 'COMPLETED', error = null, prob
     runMarker: marker,
     codexExecutableIdentity: TESTED_EXECUTABLE_IDENTITY,
   }));
-  return {
+  return withSyntheticScope({
     status,
+    elevationState: 'CONFIRMED_STANDARD_USER',
     codexSource: 'NEWER_COMPLETE_BUNDLE',
     codexExecutableIdentity: TESTED_EXECUTABLE_IDENTITY,
     codexProcessStarted: status === 'COMPLETED' && boundProbes.length === 6,
@@ -4387,6 +4787,12 @@ function alternativeStandaloneSandbox({ status = 'COMPLETED', error = null, prob
     testedCodexVersion: 'codex-cli 0.146.0',
     activeCodexVersion: 'codex-cli 0.145.0',
     versionMismatch: true,
+    permissionProfile: ':workspace',
+    sandboxCommandSyntax: 'GENERIC_PERMISSION_PROFILE',
+    sandboxWindowsState: 'AVAILABLE',
+    executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: 'CONFIRMED',
+    resourceBindingStatus: 'CONFIRMED',
     testedBundleMetadata: {
       installType: 'standalone',
       complete: false,
@@ -4399,11 +4805,15 @@ function alternativeStandaloneSandbox({ status = 'COMPLETED', error = null, prob
       resourceVersionMatchesActive: true,
       releaseVersion: '0.146.0',
     },
-    hostPreflight: { passed: status === 'COMPLETED', filesChecked: status === 'COMPLETED' ? 2 : 0 },
-    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({ method, status: 'PASS', passed: true })),
+    hostPreflight: { passed: status === 'COMPLETED', filesChecked: status === 'COMPLETED' ? 2 : 0, error: status === 'COMPLETED' ? null : error },
+    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({
+      method, status: 'PASS', passed: true, commandStarted: true, operationAttempted: true,
+      targetIdentityStatus: 'MATCHED', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, unrelatedFailureDetected: false,
+    })),
     smoke: status === 'COMPLETED'
-      ? { passed: true, codexProcessStarted: true, stderr: '' }
-      : { passed: false, codexProcessStarted: true, stderr: error || '' },
+      ? { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true, stderr: '' }
+      : { passed: false, commandExitCode: 1, setupFailure: true, codexProcessStarted: true, stderr: error || '' },
     runtimeEvidence: error
       ? buildSandboxRuntimeEvidence(error, {
         step: 'SANDBOX_SMOKE', codexSource: 'NEWER_COMPLETE_BUNDLE', codexExecutableIdentity: TESTED_EXECUTABLE_IDENTITY,
@@ -4414,7 +4824,7 @@ function alternativeStandaloneSandbox({ status = 'COMPLETED', error = null, prob
       : { status: 'NOT_RUN', attempted: false, completed: false, errorPresent: false, message: null },
     probes: boundProbes,
     error,
-  };
+  });
 }
 
 test('active helper failure remains targeted when an alternative bundle passes its boundary', () => {
@@ -4545,8 +4955,9 @@ function matchingAlternativeSandbox({ status = 'COMPLETED', probes = [], error =
     runMarker: marker,
     codexExecutableIdentity: TESTED_EXECUTABLE_IDENTITY,
   }));
-  return {
+  return withSyntheticScope({
     status,
+    elevationState: 'CONFIRMED_STANDARD_USER',
     codexSource: 'MATCHING_COMPLETE_BUNDLE',
     codexExecutableIdentity: TESTED_EXECUTABLE_IDENTITY,
     codexProcessStarted: status === 'COMPLETED' && boundProbes.length === 6,
@@ -4554,6 +4965,12 @@ function matchingAlternativeSandbox({ status = 'COMPLETED', probes = [], error =
     testedCodexVersion: 'codex-cli 0.145.0',
     activeCodexVersion: 'codex-cli 0.145.0',
     versionMismatch: false,
+    permissionProfile: ':workspace',
+    sandboxCommandSyntax: 'GENERIC_PERMISSION_PROFILE',
+    sandboxWindowsState: 'AVAILABLE',
+    executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: 'CONFIRMED',
+    resourceBindingStatus: 'NOT_REQUIRED',
     testedBundleMetadata: {
       installType: 'classic',
       complete: true,
@@ -4562,21 +4979,27 @@ function matchingAlternativeSandbox({ status = 'COMPLETED', probes = [], error =
       helperResolution: 'NOT_TESTED',
       runtimeStartup: 'NOT_TESTED',
     },
-    hostPreflight: { passed: status === 'COMPLETED', filesChecked: status === 'COMPLETED' ? 2 : 0 },
-    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({ method, status: 'PASS', passed: true })),
+    hostPreflight: { passed: status === 'COMPLETED', filesChecked: status === 'COMPLETED' ? 2 : 0, error: status === 'COMPLETED' ? null : error },
+    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({
+      method, status: 'PASS', passed: true, commandStarted: true, operationAttempted: true,
+      targetIdentityStatus: 'MATCHED', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, unrelatedFailureDetected: false,
+    })),
     smoke: status === 'COMPLETED'
-      ? { passed: true, codexProcessStarted: true, stderr: '' }
-      : { passed: false, codexProcessStarted: true, stderr: error || '' },
+      ? { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true, stderr: '' }
+      : { passed: false, commandExitCode: 1, setupFailure: true, codexProcessStarted: true, stderr: error || '' },
     cleanup: status === 'COMPLETED'
       ? { status: 'COMPLETED', attempted: true, completed: true, errorPresent: false, message: 'Synthetic cleanup completed.' }
       : { status: 'NOT_RUN', attempted: false, completed: false, errorPresent: false, message: null },
     probes: boundProbes,
     error,
-  };
+  });
 }
 
 function incompleteActiveCliInventory() {
   return {
+    platform: 'win32',
+    elevated: false,
     codexVersion: 'codex-cli 0.145.0',
     config: { warnings: [] },
     activeBundle: {
@@ -4644,9 +5067,11 @@ function createSyntheticClassicCodexBundle(directory, executableContent = 'synth
 function supportedSandboxHelpOutput() {
   return [
     'Usage: codex sandbox [OPTIONS] [COMMAND]...',
+    'Options:',
     '--permission-profile <NAME>',
     '--cd <DIR>',
     '--full-auto',
+    '--include-managed-config',
   ].join('\n');
 }
 
@@ -4657,7 +5082,7 @@ function syntheticInventoryOptions(activeCodexPath, bundlePaths, codexCalls) {
       return command === 'codex.exe' ? activeCodexPath : null;
     },
     invokeCodex(args, options) {
-      codexCalls.push({ args: [...args], codexExe: options.codexExe });
+      codexCalls.push({ args: [...args], codexExe: options.codexExe, cwd: options.cwd });
       assert.equal(options.codexExe, activeCodexPath, 'inventory may invoke only the active PATH CLI');
       if (args[0] === '--version') return { status: 0, stdout: 'codex-cli 0.145.0', stderr: '' };
       return { status: 0, stdout: supportedSandboxHelpOutput(), stderr: '' };
@@ -4683,10 +5108,11 @@ test('production inventory starts only the active PATH CLI and leaves one or man
   const codexCalls = [];
   const inventory = getCodexInventory(
     { CODEX_HOME: path.join(root, 'codex-home'), CANARY_NODE_SOURCE: 'TEST' },
-    syntheticInventoryOptions(activeCodexPath, alternatives, codexCalls)
+    { ...syntheticInventoryOptions(activeCodexPath, alternatives, codexCalls), diagnosticCwd: path.join(root, 'diagnostics') }
   );
 
   assert.deepEqual(codexCalls.map((call) => call.args), [['--version'], ['sandbox', '--help']]);
+  assert.equal(codexCalls.every((call) => call.cwd === path.join(root, 'diagnostics')), true);
   assert.equal(inventory.alternativeExecutables.length, 2);
   for (const candidate of inventory.alternativeExecutables) {
     assert.equal(candidate.filesystemDiscovery, 'DISCOVERED');
@@ -4796,8 +5222,9 @@ test('only an explicitly selected and identity-bound alternative may run version
   assert.deepEqual(calls, []);
 
   const diagnosed = diagnoseExplicitlySelectedCodexExecutable(inventory, candidate, {
+    diagnosticCwd: path.join(root, 'diagnostics'),
     invokeCodex(args, options) {
-      calls.push({ args: [...args], codexExe: options.codexExe });
+      calls.push({ args: [...args], codexExe: options.codexExe, cwd: options.cwd });
       assert.equal(options.codexExe, alternativeCodexPath);
       return args[0] === '--version'
         ? { status: 0, stdout: 'codex-cli 0.145.0', stderr: '' }
@@ -4806,6 +5233,7 @@ test('only an explicitly selected and identity-bound alternative may run version
   });
   assert.equal(diagnosed.ready, true);
   assert.deepEqual(calls.map((call) => call.args), [['--version'], ['sandbox', '--help']]);
+  assert.equal(calls.every((call) => call.cwd === path.join(root, 'diagnostics')), true);
   assert.equal(validateSelectedExecutableBinding(diagnosed.selectedExecutableBinding, alternativeCodexPath).valid, true);
   assert.equal(alternatives[0].selectionStatus, 'SELECTED');
   assert.equal(alternatives[0].diagnosticStatus, 'COMPLETED');
@@ -4931,6 +5359,7 @@ test('a classic alternative requires the unchanged explicit selection binding be
   const appRoot = path.join(root, 'app');
   const sandbox = runSandboxProbes({
     appRoot,
+    elevated: false,
     sandboxWindowsState: 'AVAILABLE',
     sandboxCommandContract: TEST_SANDBOX_COMMAND_CONTRACT,
     codexExe: executable,
