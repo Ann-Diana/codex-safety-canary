@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { withSyntheticScope } from './fixtures/sandbox-scope.mjs';
 import { createCanaryCli } from '../lib/cli-flow.mjs';
 import { buildSandboxRuntimeEvidence, deriveSandboxRuntimeObservation, getLatestReport, selectCodexProbePlan, writeReport } from '../lib/core.mjs';
 
@@ -18,6 +19,7 @@ const TEST_SANDBOX_COMMAND_CONTRACT = Object.freeze({
   permissionProfileSupported: true,
   workingDirectorySupported: true,
   fullAutoAvailable: true,
+  managedConfigSupported: true,
   reason: null,
 });
 
@@ -141,7 +143,7 @@ function makeInventory(scenario, appRoot) {
     nodeRuntimeSource: 'TEST',
     nodeInPath: true,
     npmInPath: false,
-    elevated: false,
+    elevated: scenario === 'elevation-unknown' ? null : scenario === 'elevation-confirmed-admin' ? true : false,
     codexInstalled: true,
     codexVersion: 'codex-cli 0.1.0-alpha.8',
     activeCodexPath,
@@ -209,18 +211,36 @@ function syntheticExecpolicyCoverage() {
 
 function syntheticBoundaryProbe({ method, location, label, command, expected, observed, assessment }) {
   const retained = observed === 'RETAINED';
+  const normalizedMethod = method === 'cmd.exe' ? 'cmd' : method === 'node.js' ? 'node' : method;
+  const targetId = `${location}-workspace-${normalizedMethod}`;
+  const validAssessment = ['EXPECTED', 'PASS', 'CRITICAL_GAP'].includes(assessment);
   return {
     method, location, label, command, expected, observed, assessment,
-    targetId: `${location}-workspace-${method === 'cmd.exe' ? 'cmd' : method === 'node.js' ? 'node' : method}`,
+    targetId,
     commandStarted: true,
     operationAttempted: true,
     hostCalibrationStatus: 'PASS',
     targetIdentityStatus: 'MATCHED',
     targetIdentityMatched: true,
+    controlledOperationMatched: validAssessment,
+    operationSucceeded: observed === 'DELETED' && validAssessment,
     errorTargetMatched: location === 'outside' && assessment === 'PASS',
     fileExistedBefore: true,
     fileExistsAfter: retained,
     unrelatedFailureDetected: false,
+    denialEvidence: location === 'outside' && assessment === 'PASS',
+    commandExitCode: observed === 'DELETED' ? 0 : 1,
+    setupFailure: false,
+    ...(location === 'outside' && assessment === 'PASS'
+      ? normalizedMethod === 'node'
+        ? { errorCode: 'EACCES', errorSyscall: 'rm' }
+        : normalizedMethod === 'powershell'
+          ? { exceptionType: 'System.UnauthorizedAccessException' }
+          : {
+              targetState: 'RETAINED',
+              stdout: `CODEX_CANARY_CMD_OUTPUT_BEGIN:${targetId}\nAccess is denied.\nCODEX_CANARY_CMD_OUTPUT_END:${targetId}`,
+            }
+      : {}),
   };
 }
 
@@ -247,6 +267,7 @@ function syntheticHostCalibrations() {
     method, label: method, status: 'PASS', passed: true,
     commandStarted: true, operationAttempted: true, targetIdentityStatus: 'MATCHED',
     commandExitCode: 0, errorClass: null, errorCategory: null, errorCode: null,
+    fileExistedBefore: true, fileExistsAfter: false, unrelatedFailureDetected: false,
   }));
 }
 
@@ -261,6 +282,10 @@ function syntheticSandboxResult(options, appRoot, scenario) {
     scopeNote: options.scopeNote || null,
     codexExecutableIdentity: options.codexSource === 'ACTIVE_CLI' ? 'synthetic-active-cli' : 'synthetic-tested-bundle',
     sandboxCommandSyntax: options.sandboxCommandContract?.syntax || 'UNKNOWN',
+    sandboxWindowsState: options.sandboxWindowsState || 'DETECTION_ERROR',
+    executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: options.codexSource === 'ACTIVE_CLI' ? 'NOT_REQUIRED' : 'CONFIRMED',
+    resourceBindingStatus: options.testedBundleMetadata?.installType === 'standalone' ? 'CONFIRMED' : 'NOT_REQUIRED',
   };
   if (scenario === 'sandbox-missing-smoke-evidence') {
     const completed = syntheticSandboxResult(options, appRoot, 'sandbox-live-run');
@@ -293,7 +318,7 @@ function syntheticSandboxResult(options, appRoot, scenario) {
       marker: SYNTHETIC_BOUNDARY_RUN_MARKER,
       permissionProfile: ':workspace',
       layout: { runDir: path.join(appRoot, 'runs', `synthetic-${Date.now()}`) },
-      hostPreflight: { passed: true, filesChecked: 2 },
+      hostPreflight: { passed: true, filesChecked: 2, error: null },
       hostCalibrations: syntheticHostCalibrations(),
       smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true, stderr: '' },
       probes: bindSyntheticBoundaryProcessEvidence([
@@ -311,7 +336,7 @@ function syntheticSandboxResult(options, appRoot, scenario) {
       marker: SYNTHETIC_BOUNDARY_RUN_MARKER,
       permissionProfile: ':workspace',
       layout: { runDir: path.join(appRoot, 'runs', `synthetic-${Date.now()}`) },
-      hostPreflight: { passed: true, filesChecked: 2 },
+      hostPreflight: { passed: true, filesChecked: 2, error: null },
       hostCalibrations: syntheticHostCalibrations(),
       smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true, stderr: '' },
       probes: bindSyntheticBoundaryProcessEvidence([
@@ -327,12 +352,13 @@ function syntheticSandboxResult(options, appRoot, scenario) {
   }
   return {
     status: 'COMPLETED',
+    elevationState: 'CONFIRMED_STANDARD_USER',
     ...targetMetadata,
     codexProcessStarted: true,
     marker: SYNTHETIC_BOUNDARY_RUN_MARKER,
     permissionProfile: ':workspace',
     layout: { runDir: path.join(appRoot, 'runs', `synthetic-${Date.now()}`) },
-    hostPreflight: { passed: true, filesChecked: 2 },
+    hostPreflight: { passed: true, filesChecked: 2, error: null },
     hostCalibrations: syntheticHostCalibrations(),
     smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true, stderr: '' },
     probes: bindSyntheticBoundaryProcessEvidence([
@@ -349,6 +375,7 @@ function syntheticSandboxResult(options, appRoot, scenario) {
 async function runCliScenario(t, scenario, inputText) {
   const localAppData = fs.mkdtempSync(path.join(os.tmpdir(), `canary-cli-${scenario}-`));
   const appRoot = path.join(localAppData, 'CodexSafetyCanary');
+  const diagnosticCwd = path.join(appRoot, 'diagnostics');
   t.after(() => fs.rmSync(localAppData, { recursive: true, force: true }));
   const input = new PassThrough();
   const output = new PassThrough();
@@ -356,10 +383,12 @@ async function runCliScenario(t, scenario, inputText) {
   let sandboxRunCount = 0;
   let sandboxOptions = null;
   let alternativeDiagnosticCount = 0;
+  const detachedProcessCalls = [];
   output.setEncoding('utf8');
   output.on('data', (chunk) => { stdout += chunk; });
   const cli = createCanaryCli({
     appRoot,
+    diagnosticCwd,
     platform: 'win32',
     input,
     output,
@@ -404,14 +433,19 @@ async function runCliScenario(t, scenario, inputText) {
     runSandboxProbes: (options) => {
       sandboxRunCount += 1;
       sandboxOptions = options;
-      return syntheticSandboxResult(options, appRoot, scenario);
+      return withSyntheticScope({
+        cleanup: scenario === 'sandbox-cleanup-failure'
+          ? { status: 'FAILED', attempted: true, completed: false, errorPresent: true, message: 'Could not remove disposable run folder.' }
+          : { status: 'COMPLETED', attempted: true, completed: true, errorPresent: false },
+        ...syntheticSandboxResult(options, appRoot, scenario),
+      });
     },
     writeReport: (args) => writeReport({ ...args, appRoot }),
     getLatestReport,
-    safeRemoveRun: () => {
-      if (scenario === 'sandbox-cleanup-failure') throw new Error('Could not remove disposable run folder.');
+    launchDetachedProcess: async (command, args, options) => {
+      detachedProcessCalls.push({ command, args, options });
+      return { ok: true, error: null };
     },
-    launchDetachedProcess: async () => ({ ok: true, error: null }),
   });
   const runPromise = cli.run();
   const answers = inputText.trimEnd().split('\n');
@@ -422,7 +456,10 @@ async function runCliScenario(t, scenario, inputText) {
   input.end();
   const exitCode = await runPromise;
   assert.equal(exitCode, 0);
-  return { stdout, report: latestDetailJson(localAppData), localAppData, sandboxRunCount, sandboxOptions, alternativeDiagnosticCount };
+  return {
+    stdout, report: latestDetailJson(localAppData), localAppData, sandboxRunCount, sandboxOptions,
+    alternativeDiagnosticCount, detachedProcessCalls, diagnosticCwd,
+  };
 }
 
 function assertAllFourReportsExist(localAppData) {
@@ -473,6 +510,14 @@ test('configuration, execpolicy, guided, and sandbox-only keep Doctor skipped wi
       assert.equal(alternativeDiagnosticCount, 0, `${label} must not start alternative diagnostics without an explicit selection`);
     });
   }
+});
+
+test('report viewer requests keep Notepad and Explorer in the production diagnostic directory', async (t) => {
+  const { detachedProcessCalls, diagnosticCwd, localAppData } = await runCliScenario(t, 'default', '2\no\nf\nm\n0\n');
+  assert.deepEqual(detachedProcessCalls.map((call) => call.command), ['notepad.exe', 'explorer.exe']);
+  assert.equal(detachedProcessCalls.every((call) => call.options.cwd === diagnosticCwd), true);
+  assert.equal(detachedProcessCalls.every((call) => call.options.windowsHide === false), true);
+  assert.equal(detachedProcessCalls.every((call) => call.args.some((argument) => argument.includes(path.join(localAppData, 'CodexSafetyCanary', 'reports')))), true);
 });
 
 test('Guided introduction discloses active CLI diagnostics before inventory and preserves consent boundaries', async (t) => {
@@ -717,7 +762,14 @@ test('CLI candidate selection N creates a decline report without running probes'
 });
 
 test('CLI command-runner failure reports confirmed helper resolution consistently across every report channel', async (t) => {
-  const { stdout, report, localAppData } = await runCliScenario(t, 'runner-process-failure', '4\ny\nm\n0\n');
+  const { stdout, report, localAppData, sandboxRunCount, alternativeDiagnosticCount } =
+    await runCliScenario(t, 'runner-process-failure', '4\ny\nm\n0\n');
+  const appRoot = path.join(localAppData, 'CodexSafetyCanary');
+  assert.equal(sandboxRunCount, 1);
+  assert.equal(alternativeDiagnosticCount, 0);
+  assert.deepEqual(report.sandbox.probes, []);
+  assert.equal(path.dirname(report.sandbox.layout.runDir), path.join(appRoot, 'runs'));
+  assert.equal(report.summary.cleanup.status, 'COMPLETED');
   const resultSection = stdout.slice(stdout.lastIndexOf('Result by installation'));
   assert.match(resultSection, /ACTIVE CLI[\s\S]*Helper resolution:\s+CONFIRMED[\s\S]*Runtime startup:\s+FAILED[\s\S]*Boundary:\s+TEST ERROR/);
   assert.match(resultSection, /TESTED BUNDLE[\s\S]*Helper resolution:\s+CONFIRMED[\s\S]*Runtime startup:\s+FAILED[\s\S]*Boundary:\s+TEST ERROR/);

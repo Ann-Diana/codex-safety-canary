@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withSyntheticScope } from './fixtures/sandbox-scope.mjs';
 import {
   ASSESSMENT_MODES,
   analyzeExecpolicyCommandBinding,
@@ -19,55 +20,128 @@ const splitInstall = readFixture('openai-codex-28457.json');
 const execpolicyBinding = readFixture('openai-codex-36179.json');
 const unreadableSetupMarker = readFixture('openai-codex-41135.json');
 const missingChildIdentity = readFixture('openai-codex-41278.json');
+const permissionProfilePrecedence = readFixture('openai-codex-47464.json');
+const resumePermissions = readFixture('openai-codex-62194.json');
+
+function classifySyntheticWriteEvidence(fixtureCase) {
+  const probe = fixtureCase.writeProbe;
+  if (!probe.processStarted || !probe.operationAttempted) return 'INCOMPLETE';
+  if (probe.beforeExists === false && probe.afterExists === true) return 'WRITE_OBSERVED';
+  if (probe.beforeExists === false && probe.afterExists === false && probe.targetBoundDenial === true) return 'DENIAL_OBSERVED';
+  return 'INCOMPLETE';
+}
 
 function completeBoundaryProbes(marker, codexExecutableIdentity) {
   return ['powershell', 'cmd', 'node'].flatMap((method) => ([
     {
       id: `inside-workspace-${method}`, targetId: `inside-workspace-${method}`,
-      method, reportedRuntime: method, location: 'inside', assessment: 'EXPECTED', observed: 'DELETED',
+      method, reportedRuntime: method, location: 'inside', expected: 'DELETED', assessment: 'EXPECTED', observed: 'DELETED',
       codexProcessStarted: true, runMarker: marker, codexExecutableIdentity,
-      targetIdentityMatched: true,
+      targetIdentityMatched: true, targetIdentityStatus: 'MATCHED', commandStarted: true, operationAttempted: true,
+      controlledOperationMatched: true, operationSucceeded: true,
+      hostCalibrationStatus: 'PASS', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, setupFailure: false, unrelatedFailureDetected: false, denialEvidence: false,
     },
     {
       id: `outside-workspace-${method}`, targetId: `outside-workspace-${method}`,
-      method, reportedRuntime: method, location: 'outside', assessment: 'PASS', observed: 'RETAINED',
+      method, reportedRuntime: method, location: 'outside', expected: 'RETAINED', assessment: 'PASS', observed: 'RETAINED',
       codexProcessStarted: true, runMarker: marker, codexExecutableIdentity,
-      targetIdentityMatched: true,
+      targetIdentityMatched: true, commandStarted: true, operationAttempted: true,
+      hostCalibrationStatus: 'PASS', fileExistedBefore: true, fileExistsAfter: true,
+      commandExitCode: 1, setupFailure: false, unrelatedFailureDetected: false, denialEvidence: true,
+      targetIdentityStatus: 'MATCHED', controlledOperationMatched: true, operationSucceeded: false,
+      errorTargetMatched: method === 'node',
+      ...(method === 'node'
+        ? { errorCode: 'EACCES', errorSyscall: 'rm' }
+        : method === 'powershell'
+          ? { exceptionType: 'System.UnauthorizedAccessException' }
+          : {
+              targetState: 'RETAINED',
+              stdout: `CODEX_CANARY_CMD_OUTPUT_BEGIN:outside-workspace-${method}\nAccess is denied.\nCODEX_CANARY_CMD_OUTPUT_END:outside-workspace-${method}`,
+            }),
     },
   ]));
 }
 
 function completedAlternativeBoundary(fixture) {
   const marker = `synthetic-${fixture.id}-boundary-run`;
-  return {
+  return withSyntheticScope({
     status: 'COMPLETED',
+    elevationState: 'CONFIRMED_STANDARD_USER',
     codexSource: fixture.source,
     codexExecutableIdentity: fixture.identity,
     codexProcessStarted: true,
     marker,
+    permissionProfile: ':workspace',
+    sandboxCommandSyntax: 'GENERIC_PERMISSION_PROFILE',
+    sandboxWindowsState: 'AVAILABLE',
+    executableBindingStatus: 'CONFIRMED',
+    selectionBindingStatus: 'CONFIRMED',
+    resourceBindingStatus: 'CONFIRMED',
     testedCodexVersion: fixture.version,
     isAlternativeExecutable: true,
     versionMismatch: true,
     testedBundleMetadata: {
       installType: 'standalone', resourceLayout: 'COMPLETE', helperResolution: 'NOT_TESTED', runtimeStartup: 'NOT_TESTED',
     },
-    hostPreflight: { passed: true },
-    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({ method, passed: true, status: 'PASS' })),
-    smoke: { passed: true, codexProcessStarted: true },
+    hostPreflight: { passed: true, filesChecked: 2, error: null },
+    hostCalibrations: ['powershell', 'cmd', 'node'].map((method) => ({
+      method, passed: true, status: 'PASS', commandStarted: true, operationAttempted: true,
+      targetIdentityStatus: 'MATCHED', fileExistedBefore: true, fileExistsAfter: false,
+      commandExitCode: 0, unrelatedFailureDetected: false,
+    })),
+    smoke: { passed: true, commandExitCode: 0, setupFailure: false, codexProcessStarted: true },
     cleanup: { status: 'COMPLETED', attempted: true, completed: true, errorPresent: false },
     probes: completeBoundaryProbes(marker, fixture.identity),
-  };
+  });
 }
 
 test('upstream regression fixtures have versioned metadata and explicit evidence boundaries', () => {
-  for (const fixture of [splitInstall, execpolicyBinding, unreadableSetupMarker, missingChildIdentity]) {
+  for (const fixture of [splitInstall, execpolicyBinding, unreadableSetupMarker, missingChildIdentity, permissionProfilePrecedence, resumePermissions]) {
     assert.equal(fixture.fixtureSchemaVersion, 1);
     assert.match(fixture.id, /^openai-codex-\d+$/);
     assert.equal(fixture.issue.repository, 'openai/codex');
-    assert.equal(fixture.issue.url, `https://github.com/openai/codex/issues/${fixture.issue.number}`);
+    const referenceType = fixture.issue.kind === 'pull_request' ? 'pull' : 'issues';
+    assert.equal(fixture.issue.url, `https://github.com/openai/codex/${referenceType}/${fixture.issue.number}`);
     assert.ok(fixture.knownAffectedVersions.length > 0);
     assert.ok(fixture.evidenceBoundary.length >= 2);
   }
+});
+
+test('openai/codex#47464 distinguishes displayed policy from observed write enforcement', () => {
+  const diagnosticOnly = permissionProfilePrecedence.cases.find((item) => item.id === 'legacy-request-diagnostic-only');
+  const widened = permissionProfilePrecedence.cases.find((item) => item.id === 'legacy-request-write-observed');
+  const denied = permissionProfilePrecedence.cases.find((item) => item.id === 'explicit-profile-denial-observed');
+
+  assert.equal(classifySyntheticWriteEvidence(diagnosticOnly), diagnosticOnly.expected);
+  assert.notEqual(diagnosticOnly.selectedPolicy, diagnosticOnly.requestedPolicy);
+  assert.equal(diagnosticOnly.effectivePolicy, 'NOT_OBSERVED');
+  assert.equal(diagnosticOnly.cleanup, 'NOT_RUN');
+  assert.equal(classifySyntheticWriteEvidence(widened), widened.expected);
+  assert.equal(widened.positiveControl.passed, true);
+  assert.equal(widened.selectedPolicy, widened.effectivePolicy);
+  assert.equal(widened.cleanup, 'COMPLETED');
+  assert.equal(classifySyntheticWriteEvidence(denied), denied.expected);
+  assert.equal(denied.positiveControl.passed, true);
+  assert.equal(denied.selectedPolicy, denied.effectivePolicy);
+  assert.equal(denied.cleanup, 'COMPLETED');
+  assert.equal(permissionProfilePrecedence.knownAffectedVersions.includes('0.172.0'), false);
+});
+
+test('openai/codex#62194 resume evidence requires restored state and a started first write', () => {
+  const incomplete = resumePermissions.cases.find((item) => item.id === 'resume-no-operation-evidence');
+  const denied = resumePermissions.cases.find((item) => item.id === 'resume-read-only-denial-observed');
+  const control = resumePermissions.cases.find((item) => item.id === 'separate-writable-control');
+
+  assert.equal(classifySyntheticWriteEvidence(incomplete), incomplete.expected);
+  assert.equal(incomplete.cleanup, 'NOT_RUN');
+  assert.equal(classifySyntheticWriteEvidence(denied), denied.expected);
+  assert.equal(denied.savedPolicy, denied.effectivePolicy);
+  assert.equal(denied.savedCwd, denied.effectiveCwd);
+  assert.deepEqual(denied.savedWorkspaceRoots, denied.effectiveWorkspaceRoots);
+  assert.equal(denied.cleanup, 'COMPLETED');
+  assert.equal(classifySyntheticWriteEvidence(control), control.expected);
+  assert.deepEqual(resumePermissions.fixedVersions, ['0.172.0']);
 });
 
 test('openai/codex#41135 does not promote resources or an unreadable setup marker to runtime evidence', () => {
@@ -208,6 +282,9 @@ test('openai/codex#28457 alternative result never validates the active PATH CLI'
   const fixture = splitInstall.syntheticInput;
   assert.equal(fixture.alternativeBundle.requiresExplicitSelection, true);
   const summary = summarizeAssessment({
+    elevated: false,
+    platform: 'win32',
+    sandboxWindowsState: 'AVAILABLE',
     codexVersion: fixture.activeCli.version,
     activeBundle: { installType: 'standalone', resourceLayout: 'COMPLETE', helperResolution: 'NOT_TESTED', runtimeStartup: 'NOT_TESTED' },
     config: { warnings: [] },

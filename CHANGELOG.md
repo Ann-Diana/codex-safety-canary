@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-alpha.13 – Unreleased
+
+- Run Windows live checks only after explicit VM consent, a confirmed standard-user session, and verification of the executable, required resources, CLI syntax, and existing guest setup.
+- Stop after failed calibration, setup or runtime drift, or incomplete operation evidence. Record cleanup independently for all allocated runs, including partial allocations.
+- Require a bound child receipt, working directory, target, controlled operation, and independently observed file outcome for each deletion. Show the requested profile, managed-configuration request, and observed boundary result separately.
+- Native acceptance of this candidate with Codex CLI 0.172.0 is pending. See the [Alpha 13 compatibility investigation](docs/evidence/alpha13-compatibility-2026-11-29.md) and [VM test plan](docs/TEST_PLAN.md#alpha-13-vm-preparation).
+
 ## 0.1.0-alpha.12 – 2026-09-04
 
 ### Added

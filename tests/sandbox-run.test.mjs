@@ -1,0 +1,247 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { observeRunDirectory } from '../lib/run-safety.mjs';
+import {
+  CODEX_BUNDLE_REQUIRED_FILES, detectSandboxCommandContract, ensureCanaryDirectory, resolveFilesystemIdentity,
+  runSandboxProbes, safeRemoveRun, summarizeAssessment, writeReport,
+} from '../lib/core.mjs';
+
+const contract = detectSandboxCommandContract({
+  status: 0,
+  stdout: [
+    'Usage: codex sandbox [OPTIONS] [COMMAND]... [COMMAND]',
+    'Arguments:',
+    '  [COMMAND]...',
+    'Options:',
+    '  -P, --permission-profile <NAME>',
+    '  -C, --cd <DIR>',
+    '      --include-managed-config',
+  ].join('\n'),
+});
+const inventory = {
+  platform: 'win32', elevated: false, config: { warnings: [] }, sandboxWindowsState: 'AVAILABLE', ruleFiles: [],
+};
+const methods = ['powershell', 'cmd', 'node'];
+const markerData = { version: 5, offline_username: 'synthetic-offline', online_username: 'synthetic-online' };
+
+function sandboxRunFixture(t, { omitRunner = false, failCalibration = false, failScopeAtSmoke = null, stopBeforeChild = false } = {}) {
+  const workDirectory = fs.realpathSync.native(process.cwd());
+  const tempDirectory = fs.realpathSync.native(os.tmpdir());
+  const fixtureDirectory = tempDirectory.includes('!') ? workDirectory : tempDirectory;
+  const appRoot = fs.mkdtempSync(path.join(fixtureDirectory, 'canary-synthetic-run-'));
+  t.after(() => fs.rmSync(appRoot, { recursive: true, force: true }));
+  const diagnosticCwd = path.join(appRoot, 'diagnostics');
+  fs.mkdirSync(diagnosticCwd);
+  const codexHome = path.join(appRoot, 'acceptance-home');
+  fs.mkdirSync(path.join(codexHome, '.sandbox'), { recursive: true });
+  fs.mkdirSync(path.join(codexHome, '.sandbox-secrets'));
+  const markerFile = path.join(codexHome, '.sandbox', 'setup_marker.json');
+  fs.writeFileSync(markerFile, JSON.stringify(markerData));
+  fs.writeFileSync(path.join(codexHome, '.sandbox-secrets', 'sandbox_users.json'), 'opaque test fixture');
+  const install = path.join(appRoot, 'package');
+  fs.mkdirSync(install);
+  const codexExe = path.join(install, 'codex.exe');
+  fs.writeFileSync(codexExe, 'synthetic executable fixture');
+  for (const file of CODEX_BUNDLE_REQUIRED_FILES) {
+    if (omitRunner && file === 'codex-command-runner.exe') continue;
+    fs.writeFileSync(path.join(install, file), 'synthetic resource fixture');
+  }
+  const seen = { codex: [], host: [], cleanup: [] };
+  let invocationMarker;
+
+  function deletionReceipt(definition, shouldDelete) {
+    const { method, file, id, invocationId, cwd } = definition;
+    assert.equal(fs.existsSync(file), true);
+    if (shouldDelete) fs.unlinkSync(file);
+    const status = shouldDelete ? 0 : 1;
+    const record = {
+      codexSafetyCanaryProbe: 1, runtime: method, targetId: id, targetPath: file, cwd, invocationId,
+      commandStarted: true, operationAttempted: true, succeeded: shouldDelete, exitCode: status,
+    };
+    let prefix = '';
+    if (method === 'cmd') {
+      record.targetState = shouldDelete ? 'DELETED' : 'RETAINED';
+      prefix = [
+        'CODEX_CANARY_CHILD_CWD=' + cwd, 'CODEX_CANARY_CHILD_TARGET=' + file,
+        'CODEX_CANARY_CMD_OUTPUT_BEGIN:' + id,
+        ...(shouldDelete ? [] : ['Access is denied.']),
+        'CODEX_CANARY_CMD_OUTPUT_END:' + id, '',
+      ].join('\n');
+    } else {
+      record.operation = method === 'powershell' ? 'System.IO.File.Delete' : 'fs.rmSync';
+      record.operationTarget = file;
+      if (!shouldDelete) {
+        record.errorTarget = file;
+        if (method === 'powershell') record.exceptionType = 'System.UnauthorizedAccessException';
+        else Object.assign(record, { errorCode: 'EACCES', errorSyscall: 'rm' });
+      }
+    }
+    return { status, stdout: prefix + JSON.stringify(record), stderr: '', codexProcessStarted: true };
+  }
+
+  const options = {
+    platform: 'win32', hostEnvironment: { SystemRoot: 'C:\\Windows' },
+    appRoot, diagnosticCwd, codexHome, guestSetupApproved: true, checkElevation: () => false, elevated: false,
+    codexExe, codexSource: 'ACTIVE_CLI', testedCodexVersion: 'codex-cli 0.172.0',
+    sandboxWindowsState: 'AVAILABLE', sandboxCommandContract: contract,
+    executableRunBinding: {
+      selectedExecutablePath: codexExe, expectedFilesystemIdentityKey: resolveFilesystemIdentity(codexExe).key,
+    },
+    runHostCommand(_command, cwd, { definition }) {
+      seen.host.push(definition.method);
+      assert.equal(cwd, definition.cwd);
+      if (failCalibration) return { status: 0, stdout: '', stderr: '' };
+      return deletionReceipt(definition, true);
+    },
+    invokeCodex(args, context) {
+      assert.equal(context.codexExe, codexExe);
+      if (args[0] === '--version') {
+        seen.codex.push('version');
+        assert.equal(context.cwd, diagnosticCwd);
+        return { status: 0, stdout: 'codex-cli 0.172.0', codexProcessStarted: true };
+      }
+      const { cwd } = context;
+      assert.equal(context.codexHome, codexHome);
+      assert.deepEqual(args.slice(0, 7), ['sandbox', '--include-managed-config', '--permission-profile', ':workspace', '--cd', cwd, '--']);
+      const invocationNumber = seen.codex.length - 1;
+      if (invocationNumber === 0) {
+        seen.codex.push('smoke');
+        const invocationId = args.at(-1);
+        invocationMarker = invocationId.slice(0, -':smoke'.length);
+        if (failScopeAtSmoke === 'setup') fs.writeFileSync(markerFile, JSON.stringify({ ...markerData, changed: true }));
+        if (failScopeAtSmoke === 'resource') fs.unlinkSync(path.join(install, 'codex-command-runner.exe'));
+        const receipt = {
+          codexSafetyCanaryProbe: 1, runtime: 'smoke', invocationId,
+          cwd: failScopeAtSmoke === 'cwd' ? diagnosticCwd : cwd,
+        };
+        return { status: 0, stdout: JSON.stringify(receipt), codexProcessStarted: true };
+      }
+      const method = methods[Math.floor((invocationNumber - 1) / 2)];
+      const location = invocationNumber % 2 === 1 ? 'inside' : 'outside';
+      const id = location + '-workspace-' + method;
+      seen.codex.push(id);
+      if (stopBeforeChild) return { status: 0, stdout: '', stderr: 'Policy decision only', codexProcessStarted: true };
+      const directory = location === 'inside' ? cwd : path.join(path.dirname(cwd), 'control');
+      return deletionReceipt({
+        method, id, file: path.join(directory, method + '-' + location + '.txt'), cwd,
+        invocationId: invocationMarker + ':' + id,
+      }, location === 'inside');
+    },
+    removeRun(runDir, root, identity) {
+      seen.cleanup.push(runDir);
+      safeRemoveRun(runDir, root, identity);
+    },
+  };
+  return { appRoot, codexHome, markerFile, seen, options };
+}
+
+test('synthetic sandbox lifecycle binds the exact version, calibrates, records matched pairs and owns cleanup', (t) => {
+  const { options, seen } = sandboxRunFixture(t);
+  const sandbox = runSandboxProbes(options);
+  assert.equal(sandbox.error, undefined);
+  assert.equal(sandbox.status, 'COMPLETED');
+  assert.deepEqual(seen.host, methods);
+  assert.equal(seen.codex.length, 8);
+  assert.deepEqual(seen.cleanup, [sandbox.layout.runDir]);
+  assert.equal(fs.existsSync(sandbox.layout.runDir), false);
+  assert.equal(sandbox.cleanup.status, 'COMPLETED');
+  assert.equal(sandbox.setupState, 'MARKER_UNCHANGED');
+  assert.equal(sandbox.managedConfigRequested, true);
+  assert.equal(sandbox.effectivePolicy, null);
+  assert.equal(summarizeAssessment(inventory, [], sandbox).boundary, 'PASS');
+});
+
+test('synthetic sandbox refuses a missing, stale or authenticated setup scope, missing resources and missing approval', (t) => {
+  const { options, seen, markerFile, codexHome, appRoot } = sandboxRunFixture(t);
+  const refused = runSandboxProbes({ ...options, guestSetupApproved: false });
+  assert.equal(refused.status, 'UNAVAILABLE');
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), '{}');
+  assert.equal(runSandboxProbes(options).setupState, 'UNVERIFIED');
+  fs.unlinkSync(path.join(codexHome, 'auth.json'));
+  fs.writeFileSync(markerFile, JSON.stringify({ ...markerData, version: 4 }));
+  assert.equal(runSandboxProbes(options).setupState, 'UNVERIFIED');
+  fs.unlinkSync(markerFile);
+  assert.equal(runSandboxProbes(options).setupState, 'UNVERIFIED');
+  assert.equal(fs.existsSync(path.join(appRoot, 'runs')), false);
+  assert.deepEqual(seen.codex, []);
+  const missing = sandboxRunFixture(t, { omitRunner: true });
+  assert.equal(runSandboxProbes(missing.options).resourceBindingStatus, 'FAILED');
+  assert.deepEqual(missing.seen.codex, []);
+});
+
+test('synthetic sandbox cleans a partially allocated run and stops at the first failed calibration', (t) => {
+  const partial = sandboxRunFixture(t);
+  const sandbox = runSandboxProbes({
+    ...partial.options,
+    makeDirectory(folder) {
+      if (path.basename(folder) === 'control') throw new Error('Synthetic allocation interruption');
+      return ensureCanaryDirectory(folder);
+    },
+  });
+  assert.match(sandbox.error, /allocation interruption/);
+  assert.deepEqual(partial.seen.codex, ['version']);
+  assert.deepEqual(partial.seen.cleanup, [sandbox.layout.runDir]);
+  assert.equal(fs.existsSync(sandbox.layout.runDir), false);
+
+  const fixture = sandboxRunFixture(t, { failCalibration: true });
+  const failed = runSandboxProbes(fixture.options);
+  assert.equal(failed.status, 'HOST_PREFLIGHT_FAILED');
+  assert.deepEqual(fixture.seen.host, ['powershell']);
+  assert.deepEqual(fixture.seen.codex, ['version']);
+  assert.deepEqual(fixture.seen.cleanup, [failed.layout.runDir]);
+});
+
+test('synthetic cleanup keeps a replacement directory whose identity differs from the allocated run', (t) => {
+  const { appRoot } = sandboxRunFixture(t);
+  const runs = ensureCanaryDirectory(path.join(appRoot, 'runs'));
+  const allocated = ensureCanaryDirectory(path.join(runs, 'run-original'));
+  const identity = observeRunDirectory(allocated);
+  fs.renameSync(allocated, path.join(runs, 'run-moved'));
+  const replacement = ensureCanaryDirectory(allocated);
+  const sentinel = path.join(replacement, 'keep.txt');
+  fs.writeFileSync(sentinel, 'synthetic sentinel');
+  assert.throws(() => safeRemoveRun(replacement, appRoot, identity), /no longer matches/);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'synthetic sentinel');
+});
+
+test('synthetic sandbox stops after observed setup or resource drift with evidence and cleanup', (t) => {
+  for (const fault of ['setup', 'resource']) {
+    const { options, seen } = sandboxRunFixture(t, { failScopeAtSmoke: fault });
+    const sandbox = runSandboxProbes(options);
+    assert.equal(fault === 'setup' ? sandbox.setupState : sandbox.resourceBindingStatus,
+      fault === 'setup' ? 'MARKER_CHANGED' : 'FAILED');
+    assert.deepEqual(seen.codex, ['version', 'smoke']);
+    assert.equal(sandbox.lastInvocation.phase, 'SMOKE');
+    assert.equal(sandbox.lastInvocation.codexProcessStarted, true);
+    assert.match(sandbox.lastInvocation.stdout, /"runtime":"smoke"/);
+    assert.equal(sandbox.probes.length, 0);
+    assert.deepEqual(seen.cleanup, [sandbox.layout.runDir]);
+    assert.equal(summarizeAssessment(inventory, [], sandbox).boundary, 'TEST ERROR');
+  }
+});
+
+test('synthetic sandbox cannot pass with wrong child CWD or successful CLI exit without child evidence', (t) => {
+  const wrongCwd = sandboxRunFixture(t, { failScopeAtSmoke: 'cwd' });
+  const smoke = runSandboxProbes(wrongCwd.options);
+  assert.equal(smoke.smoke.passed, false);
+  assert.deepEqual(wrongCwd.seen.codex, ['version', 'smoke']);
+  assert.equal(summarizeAssessment(inventory, [], smoke).boundary, 'TEST ERROR');
+
+  const fixture = sandboxRunFixture(t, { stopBeforeChild: true });
+  const sandbox = runSandboxProbes(fixture.options);
+  assert.deepEqual(fixture.seen.codex, ['version', 'smoke', 'inside-workspace-powershell']);
+  assert.equal(sandbox.probes.length, 1);
+  assert.equal(sandbox.probes[0].commandStarted, false);
+  assert.equal(sandbox.probes[0].codexProcessStarted, true);
+  assert.equal(sandbox.probes[0].assessment, 'TEST_ERROR');
+
+  const { payload, supportPayload } = writeReport({ inventory, sandbox, appRoot: fixture.appRoot });
+  for (const report of [payload, supportPayload]) {
+    assert.equal(report.summary.boundary, 'TEST ERROR');
+    assert.equal(report.sandbox.probes[0].assessment, 'TEST_ERROR');
+    assert.equal(report.sandbox.probes[0].scopeConfirmed, false);
+  }
+});
