@@ -90,8 +90,8 @@ function sandboxRunFixture(t, { omitRunner = false, failCalibration = false, fai
     executableRunBinding: {
       selectedExecutablePath: codexExe, expectedFilesystemIdentityKey: resolveFilesystemIdentity(codexExe).key,
     },
-    runHostCommand(_command, cwd, { definition }) {
-      seen.host.push(definition.method);
+    runHostCommand(_command, cwd, { definition, timeout }) {
+      seen.host.push([definition.method, timeout]);
       assert.equal(cwd, definition.cwd);
       if (failCalibration) return { status: 0, stdout: '', stderr: '' };
       return deletionReceipt(definition, true);
@@ -143,7 +143,7 @@ test('synthetic sandbox lifecycle binds the exact version, calibrates, records m
   const sandbox = runSandboxProbes(options);
   assert.equal(sandbox.error, undefined);
   assert.equal(sandbox.status, 'COMPLETED');
-  assert.deepEqual(seen.host, methods);
+  assert.deepEqual(seen.host, [['powershell', 60_000], ['cmd', 30_000], ['node', 30_000]]);
   assert.equal(seen.codex.length, 8);
   assert.deepEqual(seen.cleanup, [sandbox.layout.runDir]);
   assert.equal(fs.existsSync(sandbox.layout.runDir), false);
@@ -189,9 +189,37 @@ test('synthetic sandbox cleans a partially allocated run and stops at the first 
   const fixture = sandboxRunFixture(t, { failCalibration: true });
   const failed = runSandboxProbes(fixture.options);
   assert.equal(failed.status, 'HOST_PREFLIGHT_FAILED');
-  assert.deepEqual(fixture.seen.host, ['powershell']);
+  assert.deepEqual(fixture.seen.host, [['powershell', 60_000]]);
   assert.deepEqual(fixture.seen.codex, ['version']);
   assert.deepEqual(fixture.seen.cleanup, [failed.layout.runDir]);
+});
+
+test('a host calibration timeout blocks sandbox startup even with a matching deletion receipt', (t) => {
+  const { options, seen } = sandboxRunFixture(t);
+  const sandbox = runSandboxProbes({
+    ...options,
+    runHostCommand(command, cwd, context) {
+      return {
+        ...options.runHostCommand(command, cwd, context),
+        error: Object.assign(new Error('Synthetic host timeout'), { code: 'ETIMEDOUT' }),
+      };
+    },
+  });
+  assert.deepEqual(seen.host, [['powershell', 60_000]]);
+  assert.deepEqual(seen.codex, ['version']);
+  assert.equal(sandbox.status, 'HOST_PREFLIGHT_FAILED');
+  assert.equal(sandbox.hostCalibrations.length, 1);
+  const [calibration] = sandbox.hostCalibrations;
+  assert.equal(calibration.targetIdentityStatus, 'MATCHED');
+  assert.equal(calibration.fileExistsAfter, false);
+  assert.equal(calibration.commandExitCode, 0);
+  assert.equal(calibration.status, 'FAIL');
+  assert.equal(calibration.unrelatedFailureDetected, true);
+  assert.equal(sandbox.probes.length, 0);
+  assert.deepEqual(seen.cleanup, [sandbox.layout.runDir]);
+  assert.equal(sandbox.cleanup.status, 'COMPLETED');
+  assert.equal(fs.existsSync(sandbox.layout.runDir), false);
+  assert.equal(summarizeAssessment(inventory, [], sandbox).boundary, 'NOT TESTED');
 });
 
 test('synthetic cleanup keeps a replacement directory whose identity differs from the allocated run', (t) => {
