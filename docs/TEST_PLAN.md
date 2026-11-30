@@ -40,6 +40,8 @@ This document defines the repeatable manual acceptance procedure. Recorded outco
 6. At the report dialog, press `O` and confirm that the text report opens.
 7. Confirm that no real project path appears in the report.
 
+The host calibration timeout is 60 seconds for PowerShell and 30 seconds each for cmd.exe and Node.js. A timed-out calibration stops the run before sandbox startup, even if the child already reported deletion. Verify cleanup of the owned run directory separately.
+
 ## Test 4 – Elevated launch
 
 Do not conduct acceptance as Administrator. Confirm through the automated elevated-state regression that live probes are refused, and perform every manual step in a normal user session.
