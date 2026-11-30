@@ -683,15 +683,17 @@ test('Windows Codex wrapper proves the executable start separately from the wrap
   assert.equal(childStarted.stderr, 'native diagnostic\r\n');
 });
 
-test('safeRemoveRun only removes a child of runs', () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-test-'));
+test('safeRemoveRun only removes a child of runs', (t) => {
+  const created = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-test-'));
+  t.after(() => fs.rmSync(created, { recursive: true, force: true }));
+  // Windows can supply TEMP/TMP as short paths. Bind the fixture by its canonical name.
+  const temp = fs.realpathSync.native(created);
   const run = path.join(temp, 'runs', 'run-1');
   fs.mkdirSync(run, { recursive: true });
   fs.writeFileSync(path.join(run, 'x.txt'), 'x');
   safeRemoveRun(run, temp, observeRunDirectory(run));
   assert.equal(fs.existsSync(run), false);
   assert.throws(() => safeRemoveRun(temp, temp));
-  fs.rmSync(temp, { recursive: true, force: true });
 });
 
 test('rule discovery is user-level and deterministic', () => {
