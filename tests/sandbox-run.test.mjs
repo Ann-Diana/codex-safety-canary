@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observeRunDirectory } from '../lib/run-safety.mjs';
+import { observeExecutableIntegrity, observeRunDirectory } from '../lib/run-safety.mjs';
 import {
   CODEX_BUNDLE_REQUIRED_FILES, detectSandboxCommandContract, ensureCanaryDirectory, resolveFilesystemIdentity,
   runSandboxProbes, safeRemoveRun, summarizeAssessment, writeReport,
@@ -89,6 +89,7 @@ function sandboxRunFixture(t, { omitRunner = false, failCalibration = false, fai
     sandboxWindowsState: 'AVAILABLE', sandboxCommandContract: contract,
     executableRunBinding: {
       selectedExecutablePath: codexExe, expectedFilesystemIdentityKey: resolveFilesystemIdentity(codexExe).key,
+      executableIntegrity: observeExecutableIntegrity(codexExe),
     },
     runHostCommand(_command, cwd, { definition, timeout }) {
       seen.host.push([definition.method, timeout]);
@@ -152,6 +153,78 @@ test('synthetic sandbox lifecycle binds the exact version, calibrates, records m
   assert.equal(sandbox.managedConfigRequested, true);
   assert.equal(sandbox.effectivePolicy, null);
   assert.equal(summarizeAssessment(inventory, [], sandbox).boundary, 'PASS');
+});
+
+test('executable timestamps may change without resetting the original integrity reference', (t) => {
+  const { options, seen } = sandboxRunFixture(t);
+  const reference = options.executableRunBinding.executableIntegrity;
+  const originalInvoke = options.invokeCodex;
+  options.invokeCodex = (args, context) => {
+    const result = originalInvoke(args, context);
+    if (args[0] === '--version') fs.utimesSync(options.codexExe, new Date('2020-01-02T00:00:00Z'), new Date('2020-01-02T00:00:00Z'));
+    return result;
+  };
+  const sandbox = runSandboxProbes(options);
+  const latest = observeExecutableIntegrity(options.codexExe);
+  assert.notEqual(latest.timestamps.mtimeNs, reference.timestamps.mtimeNs);
+  assert.equal(latest.identity, reference.identity);
+  assert.equal(latest.sha256, reference.sha256);
+  assert.equal(options.executableRunBinding.executableIntegrity, reference);
+  assert.equal(sandbox.status, 'COMPLETED');
+  assert.equal(seen.codex.length, 8);
+});
+
+test('same-size executable edits are refused even with the original write time', (t) => {
+  const { options, seen } = sandboxRunFixture(t);
+  const before = fs.statSync(options.codexExe);
+  const reference = options.executableRunBinding.executableIntegrity;
+  fs.writeFileSync(options.codexExe, Buffer.alloc(before.size, 88));
+  fs.utimesSync(options.codexExe, before.atime, before.mtime);
+  assert.equal(observeExecutableIntegrity(options.codexExe).identity, reference.identity);
+  const sandbox = runSandboxProbes(options);
+  assert.equal(sandbox.executableBindingStatus, 'FAILED');
+  assert.equal(sandbox.codexProcessStarted, false);
+  assert.deepEqual(seen.codex, []);
+});
+
+test('an executable change after dispatch prevents using the child receipt and stops subsequent launches', (t) => {
+  const { options, seen } = sandboxRunFixture(t);
+  const originalInvoke = options.invokeCodex;
+  options.invokeCodex = (args, context) => {
+    const result = originalInvoke(args, context);
+    if (args[0] === 'sandbox') {
+      fs.writeFileSync(options.codexExe, Buffer.alloc(fs.statSync(options.codexExe).size, 89));
+    }
+    return result;
+  };
+  const sandbox = runSandboxProbes(options);
+  assert.equal(sandbox.executableBindingStatus, 'FAILED');
+  assert.equal(sandbox.lastInvocation.codexProcessStarted, true);
+  assert.equal(sandbox.lastInvocation.stdout, '');
+  assert.equal(sandbox.smoke, undefined);
+  assert.equal(sandbox.cleanup.status, 'COMPLETED');
+  assert.deepEqual(seen.codex, ['version', 'smoke']);
+  assert.equal(summarizeAssessment(inventory, [], sandbox).boundary, 'TEST ERROR');
+});
+
+test('an identical replacement or missing integrity evidence cannot authorize a launch', (t) => {
+  const replacement = sandboxRunFixture(t);
+  const file = replacement.options.codexExe;
+  fs.renameSync(file, file + '.original');
+  fs.copyFileSync(file + '.original', file);
+  const current = observeExecutableIntegrity(file);
+  const original = replacement.options.executableRunBinding.executableIntegrity;
+  assert.equal(current.sha256, original.sha256);
+  assert.notEqual(current.identity, original.identity);
+  assert.equal(runSandboxProbes(replacement.options).executableBindingStatus, 'FAILED');
+  assert.deepEqual(replacement.seen.codex, []);
+
+  const missing = sandboxRunFixture(t);
+  const { identity, ...incomplete } = missing.options.executableRunBinding.executableIntegrity;
+  assert.ok(identity);
+  missing.options.executableRunBinding.executableIntegrity = incomplete;
+  assert.equal(runSandboxProbes(missing.options).executableBindingStatus, 'FAILED');
+  assert.deepEqual(missing.seen.codex, []);
 });
 
 test('synthetic sandbox refuses a missing, stale or authenticated setup scope, missing resources and missing approval', (t) => {

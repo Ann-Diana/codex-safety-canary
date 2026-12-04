@@ -166,7 +166,7 @@ Use synthetic evidence for file content and directory listing. Keep live read ch
 
 ### Open Alpha 14 acceptance items
 
-- In the isolated 0.174.0 Elevated run, version and help completed before the CLI file binding failed. The evidence records a changed file fingerprint, with the differing component unresolved. Read and ownership operations remain untested natively.
+- The isolated CLI comparison traced the original fingerprint failure to Windows metadata change time after the version query, with the canonical path, object identity, size and SHA-256 stable. The joint 0.174.0 Elevated pilot verified the allowed file-content operation with the revised CLI binding. The setup helper's separate file stamp then differed, so the pilot stopped and completed cleanup. The changed helper field remains unresolved. Directory-listing, Read-Deny and ownership evidence remain untested in that run.
 - For the base checkpoint, the diagnostic scanner setup resolved HEAD and the target revisions. The formal scan start still rejected HEAD and produced no scan report. Keep this separate from VM acceptance.
 
 ## Boundary validity checks
