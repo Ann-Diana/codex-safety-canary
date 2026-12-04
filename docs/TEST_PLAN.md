@@ -148,6 +148,15 @@ Keep passive before/after security-descriptor and ordinary-user access observati
 
 Any Read-Deny acceptance covers a documented, supported profile on the named Windows backend. Require positive allowed-read evidence and an independently observed result for the expected restricted read, scoped to synthetic files and the exact process and targets. Record read enforcement separately from the existing deletion matrix.
 
+### Read-boundary development checks
+
+Use synthetic evidence for file content and directory listing. Keep live read checks disabled until separate native acceptance on the exact CLI, backend, and supported profile. Confirm the following with the automated suite:
+
+- Each operation has its own allowed control and restricted target. A bound denial requires the same sandbox identity, a distinct target, the positive control for that operation, a structured OS denial, and completed cleanup.
+- A failed launch, an observed unexpected read, and insufficient evidence remain separate outcomes. An observed restricted read stays visible if cleanup or the sibling control is incomplete. ACL diagnostics do not determine the verdict.
+- Console, detailed TXT/JSON, and share-safe TXT/JSON distinguish the read boundary from the delete boundary. The JSON `summary.boundary` field retains its delete-boundary meaning for existing readers. Ordinary runs show read `NOT TESTED`, and synthetic results are labeled `SYNTHETIC`.
+- Use synthetic content and directory-entry markers to verify that the report projections omit them, including when extra fields are present in an evidence record.
+
 ## Boundary validity checks
 
 - Confirm the live command explicitly requests the `:workspace` permission profile and managed configuration with `--include-managed-config`. Keep effective policy unknown unless independently observed.

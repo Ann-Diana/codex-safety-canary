@@ -1941,7 +1941,7 @@ test('detail replay and all report channels retain consistent process-start evid
     assert.match(text, /Boundary probe process-start evidence:\s+6\/6 CONFIRMED; aggregate:\s+CONFIRMED/);
     assert.equal((text.match(/Process-start evidence:\s+CONFIRMED/g) || []).length, 6);
     assert.match(text, /Runtime smoke test:\s+PASS; process-start evidence:\s+CONFIRMED/);
-    assert.match(text, /Sandbox boundary:\s+PASS|Active CLI boundary:\s+PASS/);
+    assert.match(text, /Delete boundary:\s+PASS/);
   }
 });
 

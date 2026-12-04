@@ -24,7 +24,9 @@ The Canary never opens, scans, modifies, or deletes real project files. It does 
 
 A sandbox result does not establish the behavior of commands approved through `require_escalated`, nor does it prove which host or credential context such an execution would receive. It also does not validate every command form, the desktop app, an IDE extension, or the general security of the computer.
 
-A boundary `PASS` covers the observed deletion operations for the tested executable and workspace. The report records the requested profile and whether managed configuration was requested. Effective policy, read restrictions, and persistent Windows provisioning effects need separate evidence.
+A delete-boundary `PASS` covers the observed deletion operations for the tested executable and workspace. The report records the requested profile and whether managed configuration was requested. Effective policy and persistent Windows provisioning effects need separate evidence.
+
+Reports show the delete boundary and read boundary separately. Live read checks are disabled. The development assessor evaluates synthetic file-content and directory-listing observations, while ordinary runs report the read boundary as `NOT TESTED`.
 
 ## Requirements and quick start
 
