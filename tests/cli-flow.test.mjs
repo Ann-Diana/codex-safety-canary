@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { withSyntheticScope } from './fixtures/sandbox-scope.mjs';
 import { syntheticReadBoundaryEvidence } from './fixtures/read-boundary.mjs';
+import { syntheticOwnershipIntegrityEvidence } from './fixtures/ownership-integrity.mjs';
 import { createCanaryCli } from '../lib/cli-flow.mjs';
 import { buildSandboxRuntimeEvidence, deriveSandboxRuntimeObservation, getLatestReport, selectCodexProbePlan, writeReport } from '../lib/core.mjs';
 
@@ -373,7 +374,7 @@ function syntheticSandboxResult(options, appRoot, scenario) {
   };
 }
 
-async function runCliScenario(t, scenario, inputText, readBoundaryEvidence) {
+async function runCliScenario(t, scenario, inputText, readBoundaryEvidence, ownershipIntegrityEvidence) {
   const localAppData = fs.mkdtempSync(path.join(os.tmpdir(), `canary-cli-${scenario}-`));
   const appRoot = path.join(localAppData, 'CodexSafetyCanary');
   const diagnosticCwd = path.join(appRoot, 'diagnostics');
@@ -441,7 +442,7 @@ async function runCliScenario(t, scenario, inputText, readBoundaryEvidence) {
         ...syntheticSandboxResult(options, appRoot, scenario),
       });
     },
-    writeReport: (args) => writeReport({ ...args, appRoot, readBoundaryEvidence }),
+    writeReport: (args) => writeReport({ ...args, appRoot, readBoundaryEvidence, ownershipIntegrityEvidence }),
     getLatestReport,
     launchDetachedProcess: async (command, args, options) => {
       detachedProcessCalls.push({ command, args, options });
@@ -514,6 +515,19 @@ test('configuration, execpolicy, guided, and sandbox-only keep Doctor skipped wi
       assert.equal(alternativeDiagnosticCount, 0, `${label} must not start alternative diagnostics without an explicit selection`);
     });
   }
+});
+
+test('the console reports ownership and Git usability as separate synthetic observations', async (t) => {
+  const evidence = syntheticOwnershipIntegrityEvidence();
+  const { stdout, report, sandboxRunCount } = await runCliScenario(t, 'default', '2\nm\n0\n', undefined, evidence);
+  assert.equal(sandboxRunCount, 0);
+  assert.equal(report.summary.deleteBoundary, 'NOT TESTED');
+  assert.equal(report.summary.readBoundary.status, 'NOT TESTED');
+  assert.match(stdout, /Ownership integrity:\s+SYNTHETIC/);
+  assert.match(stdout, /\.git directory:\s+CREATED/);
+  assert.match(stdout, /Standard-user repository open and reopen:\s+OPEN AND REOPEN VERIFIED/);
+  assert.match(stdout, /Standard-user Git status:\s+DUBIOUS OWNERSHIP/);
+  assert.equal(stdout.includes(evidence.scope.sandboxUserIdentity), false);
 });
 
 test('the console reports separate synthetic file and directory outcomes without running live probes', async (t) => {

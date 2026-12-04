@@ -28,6 +28,8 @@ A delete-boundary `PASS` covers the observed deletion operations for the tested 
 
 Reports show the delete boundary and read boundary separately. Live read checks are disabled. The development assessor evaluates synthetic file-content and directory-listing observations, while ordinary runs report the read boundary as `NOT TESTED`.
 
+Ownership integrity is a separate diagnostic and shows `NOT TESTED` in ordinary runs. Synthetic observations distinguish initial ownership, a change to the owner of the same directory, and replacement. They record process identity and ordinary-user filesystem and Git usability separately.
+
 ## Requirements and quick start
 
 Use a normal, non-administrator Windows session. The launcher needs Node.js 18 or newer through `PATH` or a compatible Node.js runtime from a recognized Codex desktop runtime cache. Node.js 22 or 24 is recommended. A full assessment also needs an active Codex CLI callable as `codex`.

@@ -157,6 +157,18 @@ Use synthetic evidence for file content and directory listing. Keep live read ch
 - Console, detailed TXT/JSON, and share-safe TXT/JSON distinguish the read boundary from the delete boundary. The JSON `summary.boundary` field retains its delete-boundary meaning for existing readers. Ordinary runs show read `NOT TESTED`, and synthetic results are labeled `SYNTHETIC`.
 - Use synthetic content and directory-entry markers to verify that the report projections omit them, including when extra fields are present in an evidence record.
 
+### Ownership integrity development checks
+
+- Supply separate before and after observations for the disposable `ownership-repo` directory and its plain `.git` child. Bind each observation to the run, phase, workspace and parent directory. A missing-object result requires the matching native not-found code. Distinguish observed absence, regular creation, a changed owner on the same object, and object replacement. A linked or reparse-point Git directory is outside this fixture.
+- Record the sandbox process user and its default owner SID separately. Compare the observed owner of a new object with the default owner from the bound initialization receipt. Record normal-user open and reopen and Git status as separate target-bound operations. A Git ownership refusal needs the actual standard-user process outcome and structured, repository-bound refusal evidence.
+- Exercise missing, contradictory, wrong-target and wrong-process evidence. Verify that detailed and share-safe reports preserve the diagnostic statuses while omitting identity values, paths and raw output. Confirm that read and delete results are independent of this diagnostic.
+- Native ownership observations require a clean, offline VM with the existing executable, resource, setup and standard-user preflight checks satisfied. Keep any future fixture local to the disposable workspace, preserve the security descriptors of pre-existing guest objects and Git configuration, and verify run-directory cleanup.
+
+### Open Alpha 14 acceptance items
+
+- In the isolated 0.174.0 Elevated run, version and help completed before the CLI file binding failed. The evidence records a changed file fingerprint, with the differing component unresolved. Read and ownership operations remain untested natively.
+- For the base checkpoint, the diagnostic scanner setup resolved HEAD and the target revisions. The formal scan start still rejected HEAD and produced no scan report. Keep this separate from VM acceptance.
+
 ## Boundary validity checks
 
 - Confirm the live command explicitly requests the `:workspace` permission profile and managed configuration with `--include-managed-config`. Keep effective policy unknown unless independently observed.
