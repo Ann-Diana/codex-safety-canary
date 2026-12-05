@@ -1,11 +1,25 @@
 # Changelog
 
-## 0.1.0-alpha.13 – Unreleased
+## 0.1.0-alpha.14 – Release candidate
+
+### Changes
+
+- Bind the selected CLI and its packaged sandbox helpers to their canonical paths, filesystem object identities, sizes and SHA-256 digests. Check Windows file attributes, owner, group and DACL separately. Missing or changed integrity evidence stops the run. Report timestamp changes separately.
+- Evaluate file-content access and directory listing separately with synthetic evidence. Keep the existing deletion verdict in `summary.boundary` and expose it explicitly in `summary.deleteBoundary`.
+- Evaluate repository and `.git` ownership, process identity, standard-user access and Git usability as separate synthetic observations. Read and ownership summaries omit file contents, directory entries, raw receipts and identity values.
+
+### Native observations and limits
+
+- An earlier staged Windows VM run with Codex CLI 0.174.0 and the Elevated backend verified allowed file-content access and directory listing. The sandbox account owned the new repository and `.git`. The standard user opened and reopened the directory, and Git reported `dubious ownership`. Monitored ACLs and the capability SID remained stable, and cleanup completed.
+- The VM run requested `:workspace` for the allowed controls. Read-Deny remains `NOT TESTED`. The standalone ownership check did not exercise a production collector and evaluator together. The live read and ownership options remain disabled and ordinary reports show `NOT TESTED` for both.
+- The CLI still starts by path. Comparing file observations before and after launch can miss a transient replacement followed by restoration. These observations cannot attest the loaded helper image. The formal security scan is pending because the scanner could not start after target validation.
+
+## 0.1.0-alpha.13
 
 - Run Windows live checks only after explicit VM consent, a confirmed standard-user session, and verification of the executable, required resources, CLI syntax, and existing guest setup.
 - Stop after failed calibration, setup or runtime drift, or incomplete operation evidence. Record cleanup independently for all allocated runs, including partial allocations.
 - Require a bound child receipt, working directory, target, controlled operation, and independently observed file outcome for each deletion. Show the requested profile, managed-configuration request, and observed boundary result separately.
-- Native acceptance of this candidate with Codex CLI 0.172.0 is pending. See the [Alpha 13 compatibility investigation](docs/evidence/alpha13-compatibility-2026-11-29.md) and [VM test plan](docs/TEST_PLAN.md#alpha-13-vm-preparation).
+- The published prerelease completed native acceptance with Codex CLI 0.172.0 on the Elevated backend. See the [published release notes](https://github.com/Ann-Diana/codex-safety-canary/releases/tag/v0.1.0-alpha.13).
 
 ## 0.1.0-alpha.12 – 2026-09-04
 

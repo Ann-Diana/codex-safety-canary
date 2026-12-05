@@ -164,11 +164,12 @@ Use synthetic evidence for file content and directory listing. Keep live read ch
 - Exercise missing, contradictory, wrong-target and wrong-process evidence. Verify that detailed and share-safe reports preserve the diagnostic statuses while omitting identity values, paths and raw output. Confirm that read and delete results are independent of this diagnostic.
 - Native ownership observations require a clean, offline VM with the existing executable, resource, setup and standard-user preflight checks satisfied. Keep any future fixture local to the disposable workspace, preserve the security descriptors of pre-existing guest objects and Git configuration, and verify run-directory cleanup.
 
-### Open Alpha 14 acceptance items
+### Alpha 14 VM observations and acceptance limits
 
 - The isolated CLI comparison traced the original fingerprint failure to Windows metadata change time after the version query. The earlier joint 0.174.0 Elevated pilot then verified an allowed file-content operation before stopping at a changed setup-helper stamp. Passive inspection of its preserved snapshot confirmed the official CLI and both packaged helper digests. The setup helper's post-run change time falls in the execution window. Its original field-level baseline is unavailable, so that snapshot alone cannot establish continuity of its file ID. The versioned 0.174.0 command-runner runtime copy matches the packaged bytes and has a distinct file ID.
 - For the base checkpoint, the diagnostic scanner setup resolved HEAD and the target revisions. The formal scan start still rejected HEAD and produced no scan report. Keep this separate from VM acceptance.
-- A subsequent resource-bound 0.174.0 VM run verified the allowed file-content and directory-listing controls and the synthetic Git ownership case. The standard user reopened the sandbox-owned directory and Git reported dubious ownership. Packaged resources retained their integrity and security metadata, and the versioned runner copy matched the package at its separate identity. Read-Deny remains untested. This evidence applies to the staged runtime used in that run.
+- A subsequent resource-bound 0.174.0 Elevated VM run requested `:workspace` and verified the allowed file-content and directory-listing controls. It did not independently attest the effective profile or exercise a restricted target. Read-Deny remains `NOT TESTED`.
+- That same standalone pilot observed the synthetic Git ownership case. The standard user reopened the sandbox-owned directory and Git reported dubious ownership. Packaged resources retained their integrity and security metadata, and the versioned runner copy matched the package at its separate identity. The product still has no native ownership collector. These observations apply to the staged runtime and both live options remain disabled in the release candidate.
 
 ## Boundary validity checks
 
