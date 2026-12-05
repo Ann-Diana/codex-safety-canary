@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observeExecutableIntegrity, observeRunDirectory } from '../lib/run-safety.mjs';
+import {
+  checkMaterializedExecutable, compareExecutableResources, observeExecutableIntegrity,
+  observeExecutableResources, observeRunDirectory,
+} from '../lib/run-safety.mjs';
 import {
   CODEX_BUNDLE_REQUIRED_FILES, detectSandboxCommandContract, ensureCanaryDirectory, resolveFilesystemIdentity,
-  runSandboxProbes, safeRemoveRun, summarizeAssessment, writeReport,
+  observeExecutableResourceSecurity, runSandboxProbes, safeRemoveRun, summarizeAssessment, writeReport,
 } from '../lib/core.mjs';
 
 const contract = detectSandboxCommandContract({
@@ -26,6 +29,8 @@ const inventory = {
 };
 const methods = ['powershell', 'cmd', 'node'];
 const markerData = { version: 5, offline_username: 'synthetic-offline', online_username: 'synthetic-online' };
+const resourceNames = ['codex.exe', ...CODEX_BUNDLE_REQUIRED_FILES];
+const resourceSecurity = { attributes: '32', owner: 'synthetic owner', group: 'synthetic group', dacl: 'synthetic DACL' };
 
 function sandboxRunFixture(t, { omitRunner = false, failCalibration = false, failScopeAtSmoke = null, stopBeforeChild = false } = {}) {
   const workDirectory = fs.realpathSync.native(process.cwd());
@@ -91,6 +96,7 @@ function sandboxRunFixture(t, { omitRunner = false, failCalibration = false, fai
       selectedExecutablePath: codexExe, expectedFilesystemIdentityKey: resolveFilesystemIdentity(codexExe).key,
       executableIntegrity: observeExecutableIntegrity(codexExe),
     },
+    observeResourceSecurity: (paths) => paths.map(() => resourceSecurity),
     runHostCommand(_command, cwd, { definition, timeout }) {
       seen.host.push([definition.method, timeout]);
       assert.equal(cwd, definition.cwd);
@@ -225,6 +231,93 @@ test('an identical replacement or missing integrity evidence cannot authorize a 
   missing.options.executableRunBinding.executableIntegrity = incomplete;
   assert.equal(runSandboxProbes(missing.options).executableBindingStatus, 'FAILED');
   assert.deepEqual(missing.seen.codex, []);
+});
+
+test('all packaged executable resources separate timestamp drift from integrity drift', async (t) => {
+  for (const resource of resourceNames) {
+    await t.test(resource, () => {
+      const { options } = sandboxRunFixture(t);
+      const file = path.join(path.dirname(options.codexExe), resource);
+      const invoke = options.invokeCodex;
+      options.invokeCodex = (args, context) => {
+        const result = invoke(args, context);
+        if (args[0] === '--version') fs.utimesSync(file, new Date('2020-03-04T00:00:00Z'), new Date('2020-03-04T00:00:00Z'));
+        return result;
+      };
+      const sandbox = runSandboxProbes(options);
+      assert.equal(sandbox.status, 'COMPLETED');
+      assert.equal(summarizeAssessment(inventory, [], sandbox).boundary, 'PASS');
+      assert.ok(sandbox.resourceBindingChanges.some((entry) => entry.resource === resource
+        && entry.phase === 'AFTER_VERSION' && entry.timestamps.includes('mtimeNs') && entry.differences.length === 0));
+    });
+  }
+});
+
+test('all packaged executable resources fail closed with the exact integrity or security field', async (t) => {
+  const cases = ['sha256', 'identity', 'attributes', 'owner', 'group', 'dacl', 'observation'];
+  for (const resource of resourceNames) {
+    for (const field of cases) {
+      await t.test(resource + ' ' + field, () => {
+        const { options, seen } = sandboxRunFixture(t);
+        const file = path.join(path.dirname(options.codexExe), resource);
+        const invoke = options.invokeCodex;
+        let changed = false;
+        options.observeResourceSecurity = (paths) => paths.map((current) =>
+          changed && path.basename(current) === resource && field in resourceSecurity
+            ? { ...resourceSecurity, [field]: 'changed synthetic metadata' } : resourceSecurity);
+        options.invokeCodex = (args, context) => {
+          const result = invoke(args, context);
+          if (args[0] !== '--version') return result;
+          if (field === 'sha256') {
+            const stat = fs.statSync(file);
+            fs.writeFileSync(file, Buffer.alloc(stat.size, 88));
+            fs.utimesSync(file, stat.atime, stat.mtime);
+          }
+          if (field === 'identity') {
+            fs.renameSync(file, file + '.original');
+            fs.copyFileSync(file + '.original', file);
+          }
+          if (field === 'observation') fs.unlinkSync(file);
+          changed = true;
+          return result;
+        };
+        const sandbox = runSandboxProbes(options);
+        assert.deepEqual(seen.codex, ['version']);
+        assert.equal(sandbox.resourceBindingStatus, 'FAILED');
+        assert.ok(sandbox.resourceBindingChanges.some((entry) => entry.resource === resource && entry.differences.includes(field)));
+        assert.notEqual(summarizeAssessment(inventory, [], sandbox).boundary, 'PASS');
+      });
+    }
+  }
+});
+
+test('the real metadata observer supplies an independently sampled resource ACL', (t) => {
+  const { options } = sandboxRunFixture(t);
+  const [observed] = observeExecutableResources([{ name: 'codex.exe', file: options.codexExe }],
+    (paths) => observeExecutableResourceSecurity(paths, options));
+  assert.equal(typeof observed.security.attributes, 'string');
+  if (process.platform === 'win32') {
+    for (const field of ['owner', 'group', 'dacl']) assert.equal(observed.security[field].length, 64);
+  }
+});
+
+test('a same-content runtime copy retains its own object identity and cannot replace an existing reference', (t) => {
+  const { options, codexHome } = sandboxRunFixture(t);
+  const file = path.join(path.dirname(options.codexExe), 'codex-command-runner.exe');
+  const source = observeExecutableIntegrity(file);
+  const target = path.join(codexHome, 'codex-command-runner-0.174.0.exe');
+  fs.copyFileSync(file, target);
+  const files = [{ name: 'runtime command runner', file: target }];
+  const readSecurity = () => [resourceSecurity];
+  const existing = observeExecutableResources(files, readSecurity);
+  assert.equal(checkMaterializedExecutable(source, existing[0].integrity, target), true);
+  assert.equal(checkMaterializedExecutable(source, existing[0].integrity, file), false);
+  assert.equal(checkMaterializedExecutable(source, source, file), false);
+  fs.renameSync(target, target + '.retained');
+  fs.copyFileSync(file, target);
+  const next = observeExecutableResources(files, readSecurity);
+  assert.equal(checkMaterializedExecutable(source, next[0].integrity, target), true);
+  assert.deepEqual(compareExecutableResources(existing, next)[0].differences, ['identity']);
 });
 
 test('synthetic sandbox refuses a missing, stale or authenticated setup scope, missing resources and missing approval', (t) => {

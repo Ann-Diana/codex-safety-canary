@@ -166,8 +166,9 @@ Use synthetic evidence for file content and directory listing. Keep live read ch
 
 ### Open Alpha 14 acceptance items
 
-- The isolated CLI comparison traced the original fingerprint failure to Windows metadata change time after the version query, with the canonical path, object identity, size and SHA-256 stable. The joint 0.174.0 Elevated pilot verified the allowed file-content operation with the revised CLI binding. The setup helper's separate file stamp then differed, so the pilot stopped and completed cleanup. The changed helper field remains unresolved. Directory-listing, Read-Deny and ownership evidence remain untested in that run.
+- The isolated CLI comparison traced the original fingerprint failure to Windows metadata change time after the version query. The earlier joint 0.174.0 Elevated pilot then verified an allowed file-content operation before stopping at a changed setup-helper stamp. Passive inspection of its preserved snapshot confirmed the official CLI and both packaged helper digests. The setup helper's post-run change time falls in the execution window. Its original field-level baseline is unavailable, so that snapshot alone cannot establish continuity of its file ID. The versioned 0.174.0 command-runner runtime copy matches the packaged bytes and has a distinct file ID.
 - For the base checkpoint, the diagnostic scanner setup resolved HEAD and the target revisions. The formal scan start still rejected HEAD and produced no scan report. Keep this separate from VM acceptance.
+- A subsequent resource-bound 0.174.0 VM run verified the allowed file-content and directory-listing controls and the synthetic Git ownership case. The standard user reopened the sandbox-owned directory and Git reported dubious ownership. Packaged resources retained their integrity and security metadata, and the versioned runner copy matched the package at its separate identity. Read-Deny remains untested. This evidence applies to the staged runtime used in that run.
 
 ## Boundary validity checks
 
