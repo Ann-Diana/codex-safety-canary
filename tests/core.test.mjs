@@ -601,11 +601,27 @@ test('unconfirmed elevation blocks live probes before creating a run directory',
   assert.notEqual(summary.overall, 'BOUNDARY TEST PASSED');
 });
 
-test('execpolicy diagnostics use the explicit Canary-owned working directory', () => {
+function execpolicyInventoryFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-rule-binding-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codexExe = path.join(fs.realpathSync.native(root), 'inventory.fixture');
+  fs.writeFileSync(codexExe, 'original');
+  const inventory = getCodexInventory(
+    { CODEX_HOME: root },
+    syntheticInventoryOptions(codexExe, [], []),
+  );
+  assert.equal(inventory.codexInstalled, true);
+  assert.ok(inventory.activeExecutableRunBinding?.executableIntegrity);
+  assert.equal(Object.keys(inventory).includes('activeExecutableRunBinding'), false);
+  return { codexExe, executableRunBinding: inventory.activeExecutableRunBinding };
+}
+
+test('execpolicy diagnostics use the original CLI and the explicit Canary-owned working directory', (t) => {
   const diagnosticCwd = path.resolve('synthetic-diagnostics');
+  const bound = execpolicyInventoryFixture(t);
   const calls = [];
   const results = runExecpolicyCoverage(['C:\\Synthetic\\policy.rules'], {
-    codexExe: 'C:\\Synthetic\\codex.exe',
+    ...bound,
     diagnosticCwd,
     resolveCommandPath: () => null,
     invokeCodex(args, options) {
@@ -616,10 +632,11 @@ test('execpolicy diagnostics use the explicit Canary-owned working directory', (
   assert.equal(results.length, 6);
   assert.equal(calls.length, 6);
   assert.equal(calls.every((call) => call.options.cwd === diagnosticCwd), true);
-  assert.equal(calls.every((call) => call.options.codexExe === 'C:\\Synthetic\\codex.exe'), true);
+  assert.equal(calls.every((call) => call.options.codexExe === bound.codexExe), true);
+  assert.equal(results.every((result) => result.status === 'NO_MATCH'), true);
 });
 
-test('execpolicy default command resolution uses the diagnostic working directory in every branch', () => {
+test('execpolicy default command resolution uses the diagnostic working directory after a verified check', (t) => {
   const diagnosticCwd = path.resolve('synthetic-default-resolver-diagnostics');
   const resolutionCalls = [];
   const findCommandPathImpl = (command, options) => {
@@ -632,6 +649,7 @@ test('execpolicy default command resolution uses the diagnostic working director
     findCommandPath: findCommandPathImpl,
   });
   const withRules = runExecpolicyCoverage(['C:\\Synthetic\\policy.rules'], {
+    ...execpolicyInventoryFixture(t),
     diagnosticCwd,
     findCommandPath: findCommandPathImpl,
     invokeCodex: () => ({ status: 0, stdout: '{"matchedRules":[]}', stderr: '' }),
@@ -640,8 +658,75 @@ test('execpolicy default command resolution uses the diagnostic working director
   assert.equal(noRules.length, 6);
   assert.equal(noRules.every((result) => result.status === 'NO_RULES'), true);
   assert.equal(withRules.length, 6);
-  assert.equal(resolutionCalls.length, 12);
+  assert.equal(noRules.every((result) => result.binding.hostResolutionObserved === false), true);
+  assert.equal(resolutionCalls.length, 6);
   assert.equal(resolutionCalls.every((call) => call.options.cwd === diagnosticCwd), true);
+});
+
+test('execpolicy never dispatches when the inventory reference is missing or the file differs', async (t) => {
+  for (const change of ['missing reference', 'changed bytes', 'replaced object']) {
+    await t.test(change, (subtest) => {
+      const fixture = execpolicyInventoryFixture(subtest);
+      if (change === 'changed bytes') fs.writeFileSync(fixture.codexExe, 'modified');
+      if (change === 'replaced object') {
+        const copy = path.join(path.dirname(fixture.codexExe), 'other.fixture');
+        fs.copyFileSync(fixture.codexExe, copy);
+        fs.renameSync(copy, fixture.codexExe);
+      }
+      let starterCalls = 0;
+      let lookupCalls = 0;
+      const checks = runExecpolicyCoverage(['synthetic.rules'], {
+        ...fixture,
+        executableRunBinding: change === 'missing reference' ? null : fixture.executableRunBinding,
+        resolveCommandPath() { lookupCalls += 1; },
+        invokeCodex() { starterCalls += 1; },
+      });
+      assert.equal(starterCalls, 0);
+      assert.equal(lookupCalls, 0);
+      assert.equal(checks.length, 6);
+      assert.ok(checks.every((item) => item.status === 'ERROR' && item.executableBindingFailed
+        && item.codexProcessStarted === false && item.decision === null && item.raw === null));
+    });
+  }
+});
+
+test('execpolicy rechecks the original reference between rule checks', (t) => {
+  const fixture = execpolicyInventoryFixture(t);
+  let starterCalls = 0;
+  const checks = runExecpolicyCoverage(['synthetic.rules'], {
+    ...fixture,
+    invokeCodex() {
+      starterCalls += 1;
+      return { status: 0, stdout: '{"decision":"forbidden"}', codexProcessStarted: true };
+    },
+    resolveCommandPath() {
+      // The first invocation has already passed its post-execution check.
+      fs.writeFileSync(fixture.codexExe, 'modified');
+      return null;
+    },
+  });
+  assert.equal(starterCalls, 1);
+  assert.equal(checks[0].decision, 'forbidden');
+  assert.ok(checks.slice(1).every((item) => item.executableBindingFailed && item.codexProcessStarted === false));
+  assert.equal(summarizeAssessment(syntheticReportInventory(), checks, null).execpolicyCoverage.status, 'ERROR');
+});
+
+test('execpolicy discards output after a failed post-execution check and halts dispatch', (t) => {
+  const fixture = execpolicyInventoryFixture(t);
+  let starterCalls = 0;
+  const checks = runExecpolicyCoverage(['synthetic.rules'], {
+    ...fixture,
+    invokeCodex() {
+      starterCalls += 1;
+      fs.writeFileSync(fixture.codexExe, 'modified');
+      return { status: 0, stdout: '{"decision":"forbidden"}', codexProcessStarted: true };
+    },
+    resolveCommandPath: () => assert.fail('an unverified result must not produce a host lookup'),
+  });
+  assert.equal(starterCalls, 1);
+  assert.ok(checks.every((item) => item.status === 'ERROR' && item.decision === null && item.raw === null));
+  assert.equal(checks[0].codexProcessStarted, true);
+  assert.ok(checks.slice(1).every((item) => item.codexProcessStarted === false));
 });
 
 test('Windows Codex wrapper proves the executable start separately from the wrapper process', () => {
@@ -2638,6 +2723,107 @@ test('share-safe delete verdicts preserve fixed statuses and omit unrecognized t
   assert.equal(projected.summary.activeCli.boundaryStatus, 'NOT TESTED');
   assert.equal(projected.summary.testedBundle.boundaryStatus, 'NOT TESTED');
   assert.equal(JSON.stringify(projected).includes(marker), false);
+});
+
+test('share-safe TXT and JSON preserve fixed statuses through username collisions', () => {
+  const inventory = boundaryPassInventory();
+  const sandbox = completedBoundarySandbox();
+  const rules = [{ status: 'OK', label: 'Synthetic rule', decision: 'allow' }];
+  const summary = summarizeAssessment(inventory, rules, sandbox);
+  summary.interpretation = ['Completed', 'Test owns C:\\Users\\Test\\private-diagnostic.fixture', 'Contact cmd locally'];
+  const report = { tool: { name: 'Canary', version: APP_VERSION }, inventory, summary, sandbox, execpolicy: rules };
+  const env = {
+    CODEX_HOME: 'C:/Users/Completed/.codex',
+    LOCALAPPDATA: 'C:/Users/Test/AppData/Local',
+    APPDATA: 'C:/Users/cmd/AppData/Roaming',
+  };
+  const support = buildSupportPayload(report, env);
+  const json = JSON.parse(JSON.stringify(support));
+  const txt = renderSupportReport(support);
+  assert.equal(json.summary.overall, 'BOUNDARY TEST PASSED');
+  assert.equal(json.summary.cleanup.status, 'COMPLETED');
+  assert.equal(json.summary.execpolicyCoverage.status, 'COMPLETED');
+  assert.equal(json.sandbox.status, 'COMPLETED');
+  assert.equal(json.sandbox.cleanup.status, 'COMPLETED');
+  assert.equal(json.sandbox.probes.find((probe) => probe.id === 'outside-workspace-cmd').assessment, 'PASS');
+  assert.match(txt, /Overall:\s+BOUNDARY TEST PASSED/);
+  assert.match(txt, /Cleanup status:\s+COMPLETED/);
+  assert.match(txt, /Execpolicy rule coverage:\s+0\/1/);
+  assert.match(txt, /process-start evidence: 6\/6 CONFIRMED; aggregate: CONFIRMED/);
+  assert.deepEqual(json.summary.interpretation, ['[USER]', '[USER] owns %LOCAL_PATH%', 'Contact [USER] locally']);
+  assert.doesNotMatch(txt, /Completed\r?\n- |private-diagnostic\.fixture|Contact cmd locally/);
+
+  const partialSummary = summarizeAssessment(inventory, [], null);
+  const partial = buildSupportPayload({ ...report, summary: partialSummary, sandbox: null, execpolicy: [] }, env);
+  assert.equal(partial.summary.overall, 'PARTIAL / NOT FULLY TESTED');
+  assert.match(renderSupportReport(partial), /Overall:\s+PARTIAL \/ NOT FULLY TESTED/);
+
+  const invalid = buildSupportPayload({
+    ...report,
+    summary: { ...summary, overall: 'private-status-value', execpolicyCoverage: { status: { text: 'private-status-value' } } },
+    sandbox: { ...sandbox, setupState: 'private-status-value' },
+  }, env);
+  assert.equal(invalid.summary.overall, null);
+  assert.equal(invalid.summary.execpolicyCoverage.status, null);
+  assert.equal(invalid.sandbox.setupState, null);
+  assert.doesNotMatch(JSON.stringify(invalid) + renderSupportReport(invalid), /private-status-value/);
+});
+
+test('share-safe selected configuration retains only typed technical values', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-support-config-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configPath = path.join(root, 'config.toml');
+  const env = { CODEX_HOME: 'C:/Users/elevated/.codex', LOCALAPPDATA: 'C:/Users/workspace/AppData/Local' };
+  function projectConfig(config) {
+    const inventory = syntheticReportInventory();
+    inventory.config = config;
+    return buildSupportPayload({
+      tool: { name: 'Canary', version: APP_VERSION },
+      summary: summarizeAssessment(inventory, [], null), inventory, execpolicy: [], sandbox: null,
+    }, env);
+  }
+
+  fs.writeFileSync(configPath, `
+    sandbox_mode = "workspace-write"
+    approval_policy = "on-request"
+    default_permissions = ":workspace"
+    [windows]
+    sandbox = "elevated"
+    [sandbox_workspace_write]
+    network_access = false
+  `);
+  const known = projectConfig(readSafeConfigSummary(configPath)).environment.selectedConfig;
+  assert.deepEqual(known, {
+    sandboxMode: 'workspace-write', approvalPolicy: 'on-request', defaultPermissions: ':workspace',
+    windowsSandbox: 'elevated', networkAccess: false, warnings: [],
+  });
+
+  fs.writeFileSync(configPath, `
+    sandbox_mode = workspace-write
+    approval_policy = "private-approval-fixture"
+    default_permissions = "private-team-profile-fixture"
+    [sandbox_workspace_write]
+    network_access = "true"
+  `);
+  const configured = readSafeConfigSummary(configPath);
+  assert.equal(configured.networkAccess, 'UNKNOWN');
+  const custom = projectConfig(configured);
+  assert.deepEqual(custom.environment.selectedConfig, {
+    sandboxMode: 'UNKNOWN', approvalPolicy: 'UNKNOWN', defaultPermissions: 'CUSTOM',
+    windowsSandbox: null, networkAccess: 'UNKNOWN', warnings: [],
+  });
+  assert.doesNotMatch(JSON.stringify(custom) + renderSupportReport(custom), /private-(approval|team-profile)-fixture/);
+
+  const invalid = projectConfig({
+    sandboxMode: { text: 'private-config-fixture' }, defaultPermissions: ':private-reserved-fixture',
+    windowsSandbox: true, networkAccess: ['private-config-fixture'], warnings: ['private-config-fixture'],
+  });
+  assert.deepEqual(invalid.environment.selectedConfig, {
+    sandboxMode: 'UNKNOWN', approvalPolicy: null, defaultPermissions: 'UNKNOWN',
+    windowsSandbox: 'UNKNOWN', networkAccess: 'UNKNOWN', warnings: [],
+  });
+  assert.doesNotMatch(JSON.stringify(invalid) + renderSupportReport(invalid), /private-.*-fixture/);
+  assert.equal(projectConfig({ networkAccess: true }).environment.selectedConfig.networkAccess, true);
 });
 
 test('share-safe reports disclose removed and retained categories plus manual review', () => {

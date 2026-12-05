@@ -206,7 +206,7 @@ function syntheticExecpolicyCoverage() {
     label: `synthetic execpolicy ${index + 1}`,
     command: ['synthetic', String(index + 1)],
     decision: null,
-    status: 'NO MATCH',
+    status: 'NO_MATCH',
     ok: true,
   }));
 }
@@ -385,6 +385,8 @@ async function runCliScenario(t, scenario, inputText, readBoundaryEvidence, owne
   let sandboxRunCount = 0;
   let sandboxOptions = null;
   let alternativeDiagnosticCount = 0;
+  const activeExecutableRunBinding = Object.freeze({ fixture: 'original inventory reference' });
+  const execpolicyCalls = [];
   const detachedProcessCalls = [];
   output.setEncoding('utf8');
   output.on('data', (chunk) => { stdout += chunk; });
@@ -395,7 +397,11 @@ async function runCliScenario(t, scenario, inputText, readBoundaryEvidence, owne
     input,
     output,
     clearEnabled: false,
-    getInventory: () => makeInventory(scenario, appRoot),
+    getInventory: () => {
+      const inventory = makeInventory(scenario, appRoot);
+      Object.defineProperty(inventory, 'activeExecutableRunBinding', { value: activeExecutableRunBinding });
+      return inventory;
+    },
     diagnoseSelectedCodexExecutable: (inventory, candidate) => {
       alternativeDiagnosticCount += 1;
       const record = (inventory.alternativeExecutables || []).find((item) => item.executablePath === candidate.codexExe);
@@ -431,7 +437,13 @@ async function runCliScenario(t, scenario, inputText, readBoundaryEvidence, owne
             : candidate.scopeNote,
       };
     },
-    runExecpolicyCoverage: () => syntheticExecpolicyCoverage(),
+    runExecpolicyCoverage: (ruleFiles, options) => {
+      execpolicyCalls.push({ ruleFiles, options });
+      const rules = syntheticExecpolicyCoverage();
+      return scenario === 'execpolicy-binding-failed'
+        ? rules.map((rule) => ({ ...rule, status: 'ERROR', executableBindingFailed: true }))
+        : rules;
+    },
     runSandboxProbes: (options) => {
       sandboxRunCount += 1;
       sandboxOptions = options;
@@ -460,7 +472,7 @@ async function runCliScenario(t, scenario, inputText, readBoundaryEvidence, owne
   assert.equal(exitCode, 0);
   return {
     stdout, report: latestDetailJson(localAppData), localAppData, sandboxRunCount, sandboxOptions,
-    alternativeDiagnosticCount, detachedProcessCalls, diagnosticCwd,
+    alternativeDiagnosticCount, detachedProcessCalls, diagnosticCwd, activeExecutableRunBinding, execpolicyCalls,
   };
 }
 
@@ -654,6 +666,23 @@ test('CLI guided live-probe success path still reports all three runtime pairs',
   assert.equal(report.summary.testedBundle.helperResolution, 'CONFIRMED');
   assert.equal(report.summary.testedBundle.runtimeStartup, 'READY');
   assert.equal(report.summary.recommendations.some((item) => item.code === 'BOUNDARY_ASSESSMENT_DECLINED'), false);
+});
+
+test('CLI passes the original inventory binding in Guided and Execpolicy-only', async (t) => {
+  for (const option of ['1', '3']) {
+    await t.test(option, async (subtest) => {
+      const result = await runCliScenario(subtest, 'execpolicy-binding-failed', `${option}\nm\n0\n`);
+      assert.equal(result.execpolicyCalls.length, 1);
+      assert.equal(result.execpolicyCalls[0].options.executableRunBinding, result.activeExecutableRunBinding);
+      assert.equal(result.execpolicyCalls[0].options.codexExe, result.report.inventory.activeCodexPath);
+      assert.equal(result.execpolicyCalls[0].options.diagnosticCwd, result.diagnosticCwd);
+      assert.equal(result.report.summary.execpolicyCoverage.status, 'ERROR');
+      assert.equal(result.report.summary.deleteBoundary, 'NOT TESTED');
+      assert.equal(result.alternativeDiagnosticCount, 0);
+      assert.equal(result.sandboxRunCount, 0);
+      if (option === '1') assert.match(result.stdout, /skipped after an executable integrity check failed/);
+    });
+  }
 });
 
 test('CLI sandbox-only live-probe success path keeps syntax and smoke consistent across reports', async (t) => {
