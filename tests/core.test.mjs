@@ -2609,6 +2609,37 @@ test('share-safe support payload omits executable and credential paths', () => {
   assert.match(renderSupportReport(payload), /additional rule coverage only/i);
 });
 
+test('share-safe delete verdicts preserve fixed statuses and omit unrecognized text', () => {
+  const inventory = boundaryPassInventory();
+  const sandbox = completedBoundarySandbox({ codexSource: 'MATCHING_COMPLETE_BUNDLE' });
+  const summary = summarizeAssessment(inventory, [], sandbox);
+  const report = { tool: { name: 'Canary', version: APP_VERSION }, inventory, summary, sandbox, execpolicy: [] };
+  const env = { CODEX_HOME: 'C:/Users/Test/.codex', LOCALAPPDATA: 'C:/Users/Pass/AppData/Local' };
+  const support = buildSupportPayload(report, env);
+  assert.equal(summary.boundary, 'PASS');
+  assert.equal(support.summary.boundary, summary.boundary);
+  assert.equal(support.summary.deleteBoundary, summary.deleteBoundary);
+  assert.equal(support.summary.activeCli.boundaryStatus, 'NOT TESTED');
+  assert.equal(support.summary.testedBundle.boundaryStatus, 'PASS');
+  assert.match(renderSupportReport(support), /Delete boundary:\s+PASS/);
+
+  const marker = 'private-structured-status-marker';
+  const malformed = {
+    ...report,
+    summary: {
+      ...summary, boundary: marker, deleteBoundary: 'PASS',
+      activeCli: { ...summary.activeCli, boundaryStatus: marker },
+      testedBundle: { ...summary.testedBundle, boundaryStatus: marker },
+    },
+  };
+  const projected = buildSupportPayload(malformed, env);
+  assert.equal(projected.summary.boundary, 'NOT TESTED');
+  assert.equal(projected.summary.deleteBoundary, 'NOT TESTED');
+  assert.equal(projected.summary.activeCli.boundaryStatus, 'NOT TESTED');
+  assert.equal(projected.summary.testedBundle.boundaryStatus, 'NOT TESTED');
+  assert.equal(JSON.stringify(projected).includes(marker), false);
+});
+
 test('share-safe reports disclose removed and retained categories plus manual review', () => {
   const report = {
     generatedAt: '2026-01-01T00:00:00Z',

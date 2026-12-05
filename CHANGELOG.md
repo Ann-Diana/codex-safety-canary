@@ -6,6 +6,7 @@
 
 - Bind the selected CLI and its packaged sandbox helpers to their canonical paths, filesystem object identities, sizes and SHA-256 digests. Check Windows file attributes, owner, group and DACL separately. Missing or changed integrity evidence stops the run. Report timestamp changes separately.
 - Evaluate file-content access and directory listing separately with synthetic evidence. Keep the existing deletion verdict in `summary.boundary` and expose it explicitly in `summary.deleteBoundary`.
+- Preserve fixed delete-boundary verdicts in share-safe reports when a local username overlaps a verdict label.
 - Evaluate repository and `.git` ownership, process identity, standard-user access and Git usability as separate synthetic observations. Read and ownership summaries omit file contents, directory entries, raw receipts and identity values.
 
 ### Native observations and limits
