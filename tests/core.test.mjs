@@ -2997,7 +2997,8 @@ test('durable public documentation keeps release evidence in the version-specifi
   for (const line of readme.split(/\r?\n/).filter((value) => !value.startsWith('```'))) {
     assert.equal((line.match(/`/g) ?? []).length % 2, 0, `unpaired inline backtick: ${line}`);
   }
-  assert.doesNotMatch(readme, /0\.1\.0-alpha\.12|pre-fix|33378433400|abc18a9241fa86e4852477ff1e291bb9aa3e5df9bdb779c8d3ef4c72e6fd07dd|codex-cli\s+0\.|docs\/screenshots\//i);
+  assert.doesNotMatch(readme, /0\.1\.0-alpha\.12|pre-fix|33378433400|abc18a9241fa86e4852477ff1e291bb9aa3e5df9bdb779c8d3ef4c72e6fd07dd|codex-cli\s+0\./i);
+  assert.match(readme, /Every result is limited to the Codex version, executable and installation, configuration, permission profile, and environment actually tested\./);
 
   assert.doesNotMatch(faq, /recorded pre-fix|0\.1\.0-alpha\.12|33378433400|codex-cli\s+0\.|229\/229|210\/210/i);
   assert.match(faq, /## What should I do if Windows blocks the downloaded ZIP\?/);
@@ -3055,7 +3056,7 @@ test('durable public documentation keeps release evidence in the version-specifi
   assert.match(workflow, /node-version:\s*\[18, 20, 22, 24\]/);
 });
 
-test('release screenshots live in evidence and relative documentation links resolve', () => {
+test('README uses current Alpha 14 screenshots and relative documentation links resolve', () => {
   const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
   const documentPaths = [
     'README.md',
@@ -3069,18 +3070,23 @@ test('release screenshots live in evidence and relative documentation links reso
     relativePath,
     fs.readFileSync(path.join(repositoryRoot, relativePath), 'utf8'),
   ]));
-  const readme = documents['README.md'];
+  const readmeLines = documents['README.md'].split(/\r?\n/);
   const evidence = documents['docs/evidence/0.1.0-alpha.12.md'];
-  const releaseScreenshots = [
+  const menuImage = '![Alpha 14 main menu with assessment and report options](docs/screenshots/alpha14-main-menu.png)';
+  const savedReportImage = '![Saved Alpha 14 share-safe report showing Delete Boundary PASS, 3/3 runtime pairs, and completed cleanup](docs/screenshots/alpha14-saved-share-safe-report.png)';
+  assert.deepEqual(readmeLines.filter((line) => line.toLowerCase().includes('docs/screenshots/')), [menuImage, savedReportImage]);
+  const savedReportCaption = readmeLines.slice(readmeLines.indexOf(savedReportImage) + 1).find((line) => line.trim());
+  assert.equal(savedReportCaption, '*Saved share-safe report from the native acceptance of the Alpha 14 ZIP for commit `a20ea0f57e45`.*');
+
+  const historicalScreenshots = [
     '10-alpha12-menu.png',
     '11-alpha12-boundary-pass.png',
     '12-alpha12-share-safe-report.png',
   ];
 
-  assert.equal(readme.split(/docs\/screenshots\//i).length - 1, 0);
   assert.match(evidence, /screenshots depict the recorded pre-fix live run/i);
   assert.match(evidence, /not final release evidence for the process-evidence-corrected candidate/i);
-  for (const name of releaseScreenshots) {
+  for (const name of historicalScreenshots) {
     const relativePath = `../screenshots/${name}`;
     assert.equal(evidence.split(relativePath).length - 1, 1, name);
     assert.equal(fs.existsSync(path.resolve(repositoryRoot, 'docs', 'evidence', relativePath)), true, name);
@@ -3104,11 +3110,11 @@ test('release screenshots live in evidence and relative documentation links reso
 });
 
 
-test('all eighteen public PNGs are structurally valid and free of metadata-bearing chunks', () => {
+test('all twenty public PNGs are structurally valid and free of metadata-bearing chunks', () => {
   const docsRoot = fileURLToPath(new URL('../docs/', import.meta.url));
   const pngFiles = fs.readdirSync(path.join(docsRoot, 'assets')).filter((name) => name.endsWith('.png')).map((name) => path.join(docsRoot, 'assets', name))
     .concat(fs.readdirSync(path.join(docsRoot, 'screenshots')).filter((name) => name.endsWith('.png')).map((name) => path.join(docsRoot, 'screenshots', name)));
-  assert.equal(pngFiles.length, 18);
+  assert.equal(pngFiles.length, 20);
   const allowedChunks = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'sRGB', 'gAMA', 'pHYs']);
   const forbiddenChunks = new Set(['caBX', 'eXIf', 'iCCP', 'iTXt', 'tEXt', 'zTXt']);
   const forbiddenMetadataText = ['synthetic-local-user', 'private-test-user', 'c:\\users', 'appdata', 'c2pa', 'jumbf', 'openai-media-service', 'urn:uuid', '-----begin'];
