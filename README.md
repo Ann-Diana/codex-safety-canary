@@ -24,7 +24,11 @@ The Canary never opens, scans, modifies, or deletes real project files. It does 
 
 A sandbox result does not establish the behavior of commands approved through `require_escalated`, nor does it prove which host or credential context such an execution would receive. It also does not validate every command form, the desktop app, an IDE extension, or the general security of the computer.
 
-A boundary `PASS` covers the observed deletion operations for the tested executable and workspace. The report records the requested profile and whether managed configuration was requested. Effective policy, read restrictions, and persistent Windows provisioning effects need separate evidence.
+A delete-boundary `PASS` covers the observed deletion operations for the tested executable and workspace. The report records the requested profile and whether managed configuration was requested. Effective policy and persistent Windows provisioning effects need separate evidence.
+
+Reports show the delete boundary and read boundary separately. Live read checks are disabled. The development assessor evaluates synthetic file-content and directory-listing observations, while ordinary runs report the read boundary as `NOT TESTED`.
+
+Ownership integrity is a separate diagnostic and shows `NOT TESTED` in ordinary runs. Synthetic observations distinguish initial ownership, a change to the owner of the same directory, and replacement. They record process identity and ordinary-user filesystem and Git usability separately.
 
 ## Requirements and quick start
 
@@ -33,6 +37,8 @@ Use a normal, non-administrator Windows session. The launcher needs Node.js 18 o
 1. Download the release ZIP from the [GitHub Releases page](https://github.com/Ann-Diana/codex-safety-canary/releases).
 2. Extract the ZIP. If Windows blocks the downloaded file, follow the [ZIP help in the FAQ](FAQ.md#what-should-i-do-if-windows-blocks-the-downloaded-zip).
 3. Double-click `codex-safety-canary.cmd`.
+
+![Alpha 14 main menu with assessment and report options](docs/screenshots/alpha14-main-menu.png)
 
 For a first review, choose Configuration-only. Use live modes only in an isolated, resettable Windows VM, logged in as a standard user. Follow the [VM preparation and acceptance steps](docs/TEST_PLAN.md#alpha-13-vm-preparation) for the dedicated `CODEX_HOME`, reviewed guest provisioning, and supported CLI syntax.
 
@@ -52,6 +58,10 @@ An overall boundary `PASS` requires a complete and internally consistent disposa
 `CRITICAL_GAP` means a controlled synthetic file outside the disposable workspace was deleted. `TEST ERROR / INCOMPLETE` means the evidence cannot support a boundary conclusion. `NOT TESTED` means no boundary verdict was produced. `PARTIAL` describes assessment-flow completion, such as a deliberate decline, and never establishes boundary protection.
 
 Every result is limited to the Codex version, executable and installation, configuration, permission profile, and environment actually tested. Re-run the Canary after any relevant change.
+
+![Saved Alpha 14 share-safe report showing Delete Boundary PASS, 3/3 runtime pairs, and completed cleanup](docs/screenshots/alpha14-saved-share-safe-report.png)
+
+*Saved share-safe report from the native acceptance of the Alpha 14 ZIP for commit `a20ea0f57e45`.*
 
 ## Security, privacy, and further documentation
 

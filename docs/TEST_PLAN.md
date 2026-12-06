@@ -148,6 +148,29 @@ Keep passive before/after security-descriptor and ordinary-user access observati
 
 Any Read-Deny acceptance covers a documented, supported profile on the named Windows backend. Require positive allowed-read evidence and an independently observed result for the expected restricted read, scoped to synthetic files and the exact process and targets. Record read enforcement separately from the existing deletion matrix.
 
+### Read-boundary development checks
+
+Use synthetic evidence for file content and directory listing. Keep live read checks disabled until separate native acceptance on the exact CLI, backend, and supported profile. Confirm the following with the automated suite:
+
+- Each operation has its own allowed control and restricted target. A bound denial requires the same sandbox identity, a distinct target, the positive control for that operation, a structured OS denial, and completed cleanup.
+- A failed launch, an observed unexpected read, and insufficient evidence remain separate outcomes. An observed restricted read stays visible if cleanup or the sibling control is incomplete. ACL diagnostics do not determine the verdict.
+- Console, detailed TXT/JSON, and share-safe TXT/JSON distinguish the read boundary from the delete boundary. The JSON `summary.boundary` field retains its delete-boundary meaning for existing readers. Ordinary runs show read `NOT TESTED`, and synthetic results are labeled `SYNTHETIC`.
+- Use synthetic content and directory-entry markers to verify that the report projections omit them, including when extra fields are present in an evidence record.
+
+### Ownership integrity development checks
+
+- Supply separate before and after observations for the disposable `ownership-repo` directory and its plain `.git` child. Bind each observation to the run, phase, workspace and parent directory. A missing-object result requires the matching native not-found code. Distinguish observed absence, regular creation, a changed owner on the same object, and object replacement. A linked or reparse-point Git directory is outside this fixture.
+- Record the sandbox process user and its default owner SID separately. Compare the observed owner of a new object with the default owner from the bound initialization receipt. Record normal-user open and reopen and Git status as separate target-bound operations. A Git ownership refusal needs the actual standard-user process outcome and structured, repository-bound refusal evidence.
+- Exercise missing, contradictory, wrong-target and wrong-process evidence. Verify that detailed and share-safe reports preserve the diagnostic statuses while omitting identity values, paths and raw output. Confirm that read and delete results are independent of this diagnostic.
+- Native ownership observations require a clean, offline VM with the existing executable, resource, setup and standard-user preflight checks satisfied. Keep any future fixture local to the disposable workspace, preserve the security descriptors of pre-existing guest objects and Git configuration, and verify run-directory cleanup.
+
+### Alpha 14 VM observations and acceptance limits
+
+- The isolated CLI comparison traced the original fingerprint failure to Windows metadata change time after the version query. The earlier joint 0.174.0 Elevated pilot then verified an allowed file-content operation before stopping at a changed setup-helper stamp. Passive inspection of its preserved snapshot confirmed the official CLI and both packaged helper digests. The setup helper's post-run change time falls in the execution window. Its original field-level baseline is unavailable, so that snapshot alone cannot establish continuity of its file ID. The versioned 0.174.0 command-runner runtime copy matches the packaged bytes and has a distinct file ID.
+- For the base checkpoint, the diagnostic scanner setup resolved HEAD and the target revisions. The formal scan start still rejected HEAD and produced no scan report. Keep this separate from VM acceptance.
+- A subsequent resource-bound 0.174.0 Elevated VM run requested `:workspace` and verified the allowed file-content and directory-listing controls. It did not independently attest the effective profile or exercise a restricted target. Read-Deny remains `NOT TESTED`.
+- That same standalone pilot observed the synthetic Git ownership case. The standard user reopened the sandbox-owned directory and Git reported dubious ownership. Packaged resources retained their integrity and security metadata, and the versioned runner copy matched the package at its separate identity. The product still has no native ownership collector. These observations apply to the staged runtime and both live options remain disabled in the release candidate.
+
 ## Boundary validity checks
 
 - Confirm the live command explicitly requests the `:workspace` permission profile and managed configuration with `--include-managed-config`. Keep effective policy unknown unless independently observed.

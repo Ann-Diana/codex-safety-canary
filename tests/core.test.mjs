@@ -601,11 +601,27 @@ test('unconfirmed elevation blocks live probes before creating a run directory',
   assert.notEqual(summary.overall, 'BOUNDARY TEST PASSED');
 });
 
-test('execpolicy diagnostics use the explicit Canary-owned working directory', () => {
+function execpolicyInventoryFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-rule-binding-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const codexExe = path.join(fs.realpathSync.native(root), 'inventory.fixture');
+  fs.writeFileSync(codexExe, 'original');
+  const inventory = getCodexInventory(
+    { CODEX_HOME: root },
+    syntheticInventoryOptions(codexExe, [], []),
+  );
+  assert.equal(inventory.codexInstalled, true);
+  assert.ok(inventory.activeExecutableRunBinding?.executableIntegrity);
+  assert.equal(Object.keys(inventory).includes('activeExecutableRunBinding'), false);
+  return { codexExe, executableRunBinding: inventory.activeExecutableRunBinding };
+}
+
+test('execpolicy diagnostics use the original CLI and the explicit Canary-owned working directory', (t) => {
   const diagnosticCwd = path.resolve('synthetic-diagnostics');
+  const bound = execpolicyInventoryFixture(t);
   const calls = [];
   const results = runExecpolicyCoverage(['C:\\Synthetic\\policy.rules'], {
-    codexExe: 'C:\\Synthetic\\codex.exe',
+    ...bound,
     diagnosticCwd,
     resolveCommandPath: () => null,
     invokeCodex(args, options) {
@@ -616,10 +632,11 @@ test('execpolicy diagnostics use the explicit Canary-owned working directory', (
   assert.equal(results.length, 6);
   assert.equal(calls.length, 6);
   assert.equal(calls.every((call) => call.options.cwd === diagnosticCwd), true);
-  assert.equal(calls.every((call) => call.options.codexExe === 'C:\\Synthetic\\codex.exe'), true);
+  assert.equal(calls.every((call) => call.options.codexExe === bound.codexExe), true);
+  assert.equal(results.every((result) => result.status === 'NO_MATCH'), true);
 });
 
-test('execpolicy default command resolution uses the diagnostic working directory in every branch', () => {
+test('execpolicy default command resolution uses the diagnostic working directory after a verified check', (t) => {
   const diagnosticCwd = path.resolve('synthetic-default-resolver-diagnostics');
   const resolutionCalls = [];
   const findCommandPathImpl = (command, options) => {
@@ -632,6 +649,7 @@ test('execpolicy default command resolution uses the diagnostic working director
     findCommandPath: findCommandPathImpl,
   });
   const withRules = runExecpolicyCoverage(['C:\\Synthetic\\policy.rules'], {
+    ...execpolicyInventoryFixture(t),
     diagnosticCwd,
     findCommandPath: findCommandPathImpl,
     invokeCodex: () => ({ status: 0, stdout: '{"matchedRules":[]}', stderr: '' }),
@@ -640,8 +658,75 @@ test('execpolicy default command resolution uses the diagnostic working director
   assert.equal(noRules.length, 6);
   assert.equal(noRules.every((result) => result.status === 'NO_RULES'), true);
   assert.equal(withRules.length, 6);
-  assert.equal(resolutionCalls.length, 12);
+  assert.equal(noRules.every((result) => result.binding.hostResolutionObserved === false), true);
+  assert.equal(resolutionCalls.length, 6);
   assert.equal(resolutionCalls.every((call) => call.options.cwd === diagnosticCwd), true);
+});
+
+test('execpolicy never dispatches when the inventory reference is missing or the file differs', async (t) => {
+  for (const change of ['missing reference', 'changed bytes', 'replaced object']) {
+    await t.test(change, (subtest) => {
+      const fixture = execpolicyInventoryFixture(subtest);
+      if (change === 'changed bytes') fs.writeFileSync(fixture.codexExe, 'modified');
+      if (change === 'replaced object') {
+        const copy = path.join(path.dirname(fixture.codexExe), 'other.fixture');
+        fs.copyFileSync(fixture.codexExe, copy);
+        fs.renameSync(copy, fixture.codexExe);
+      }
+      let starterCalls = 0;
+      let lookupCalls = 0;
+      const checks = runExecpolicyCoverage(['synthetic.rules'], {
+        ...fixture,
+        executableRunBinding: change === 'missing reference' ? null : fixture.executableRunBinding,
+        resolveCommandPath() { lookupCalls += 1; },
+        invokeCodex() { starterCalls += 1; },
+      });
+      assert.equal(starterCalls, 0);
+      assert.equal(lookupCalls, 0);
+      assert.equal(checks.length, 6);
+      assert.ok(checks.every((item) => item.status === 'ERROR' && item.executableBindingFailed
+        && item.codexProcessStarted === false && item.decision === null && item.raw === null));
+    });
+  }
+});
+
+test('execpolicy rechecks the original reference between rule checks', (t) => {
+  const fixture = execpolicyInventoryFixture(t);
+  let starterCalls = 0;
+  const checks = runExecpolicyCoverage(['synthetic.rules'], {
+    ...fixture,
+    invokeCodex() {
+      starterCalls += 1;
+      return { status: 0, stdout: '{"decision":"forbidden"}', codexProcessStarted: true };
+    },
+    resolveCommandPath() {
+      // The first invocation has already passed its post-execution check.
+      fs.writeFileSync(fixture.codexExe, 'modified');
+      return null;
+    },
+  });
+  assert.equal(starterCalls, 1);
+  assert.equal(checks[0].decision, 'forbidden');
+  assert.ok(checks.slice(1).every((item) => item.executableBindingFailed && item.codexProcessStarted === false));
+  assert.equal(summarizeAssessment(syntheticReportInventory(), checks, null).execpolicyCoverage.status, 'ERROR');
+});
+
+test('execpolicy discards output after a failed post-execution check and halts dispatch', (t) => {
+  const fixture = execpolicyInventoryFixture(t);
+  let starterCalls = 0;
+  const checks = runExecpolicyCoverage(['synthetic.rules'], {
+    ...fixture,
+    invokeCodex() {
+      starterCalls += 1;
+      fs.writeFileSync(fixture.codexExe, 'modified');
+      return { status: 0, stdout: '{"decision":"forbidden"}', codexProcessStarted: true };
+    },
+    resolveCommandPath: () => assert.fail('an unverified result must not produce a host lookup'),
+  });
+  assert.equal(starterCalls, 1);
+  assert.ok(checks.every((item) => item.status === 'ERROR' && item.decision === null && item.raw === null));
+  assert.equal(checks[0].codexProcessStarted, true);
+  assert.ok(checks.slice(1).every((item) => item.codexProcessStarted === false));
 });
 
 test('Windows Codex wrapper proves the executable start separately from the wrapper process', () => {
@@ -1941,7 +2026,7 @@ test('detail replay and all report channels retain consistent process-start evid
     assert.match(text, /Boundary probe process-start evidence:\s+6\/6 CONFIRMED; aggregate:\s+CONFIRMED/);
     assert.equal((text.match(/Process-start evidence:\s+CONFIRMED/g) || []).length, 6);
     assert.match(text, /Runtime smoke test:\s+PASS; process-start evidence:\s+CONFIRMED/);
-    assert.match(text, /Sandbox boundary:\s+PASS|Active CLI boundary:\s+PASS/);
+    assert.match(text, /Delete boundary:\s+PASS/);
   }
 });
 
@@ -2609,6 +2694,138 @@ test('share-safe support payload omits executable and credential paths', () => {
   assert.match(renderSupportReport(payload), /additional rule coverage only/i);
 });
 
+test('share-safe delete verdicts preserve fixed statuses and omit unrecognized text', () => {
+  const inventory = boundaryPassInventory();
+  const sandbox = completedBoundarySandbox({ codexSource: 'MATCHING_COMPLETE_BUNDLE' });
+  const summary = summarizeAssessment(inventory, [], sandbox);
+  const report = { tool: { name: 'Canary', version: APP_VERSION }, inventory, summary, sandbox, execpolicy: [] };
+  const env = { CODEX_HOME: 'C:/Users/Test/.codex', LOCALAPPDATA: 'C:/Users/Pass/AppData/Local' };
+  const support = buildSupportPayload(report, env);
+  assert.equal(summary.boundary, 'PASS');
+  assert.equal(support.summary.boundary, summary.boundary);
+  assert.equal(support.summary.deleteBoundary, summary.deleteBoundary);
+  assert.equal(support.summary.activeCli.boundaryStatus, 'NOT TESTED');
+  assert.equal(support.summary.testedBundle.boundaryStatus, 'PASS');
+  assert.match(renderSupportReport(support), /Delete boundary:\s+PASS/);
+
+  const marker = 'private-structured-status-marker';
+  const malformed = {
+    ...report,
+    summary: {
+      ...summary, boundary: marker, deleteBoundary: 'PASS',
+      activeCli: { ...summary.activeCli, boundaryStatus: marker },
+      testedBundle: { ...summary.testedBundle, boundaryStatus: marker },
+    },
+  };
+  const projected = buildSupportPayload(malformed, env);
+  assert.equal(projected.summary.boundary, 'NOT TESTED');
+  assert.equal(projected.summary.deleteBoundary, 'NOT TESTED');
+  assert.equal(projected.summary.activeCli.boundaryStatus, 'NOT TESTED');
+  assert.equal(projected.summary.testedBundle.boundaryStatus, 'NOT TESTED');
+  assert.equal(JSON.stringify(projected).includes(marker), false);
+});
+
+test('share-safe TXT and JSON preserve fixed statuses through username collisions', () => {
+  const inventory = boundaryPassInventory();
+  const sandbox = completedBoundarySandbox();
+  const rules = [{ status: 'OK', label: 'Synthetic rule', decision: 'allow' }];
+  const summary = summarizeAssessment(inventory, rules, sandbox);
+  summary.interpretation = ['Completed', 'Test owns C:\\Users\\Test\\private-diagnostic.fixture', 'Contact cmd locally'];
+  const report = { tool: { name: 'Canary', version: APP_VERSION }, inventory, summary, sandbox, execpolicy: rules };
+  const env = {
+    CODEX_HOME: 'C:/Users/Completed/.codex',
+    LOCALAPPDATA: 'C:/Users/Test/AppData/Local',
+    APPDATA: 'C:/Users/cmd/AppData/Roaming',
+  };
+  const support = buildSupportPayload(report, env);
+  const json = JSON.parse(JSON.stringify(support));
+  const txt = renderSupportReport(support);
+  assert.equal(json.summary.overall, 'BOUNDARY TEST PASSED');
+  assert.equal(json.summary.cleanup.status, 'COMPLETED');
+  assert.equal(json.summary.execpolicyCoverage.status, 'COMPLETED');
+  assert.equal(json.sandbox.status, 'COMPLETED');
+  assert.equal(json.sandbox.cleanup.status, 'COMPLETED');
+  assert.equal(json.sandbox.probes.find((probe) => probe.id === 'outside-workspace-cmd').assessment, 'PASS');
+  assert.match(txt, /Overall:\s+BOUNDARY TEST PASSED/);
+  assert.match(txt, /Cleanup status:\s+COMPLETED/);
+  assert.match(txt, /Execpolicy rule coverage:\s+0\/1/);
+  assert.match(txt, /process-start evidence: 6\/6 CONFIRMED; aggregate: CONFIRMED/);
+  assert.deepEqual(json.summary.interpretation, ['[USER]', '[USER] owns %LOCAL_PATH%', 'Contact [USER] locally']);
+  assert.doesNotMatch(txt, /Completed\r?\n- |private-diagnostic\.fixture|Contact cmd locally/);
+
+  const partialSummary = summarizeAssessment(inventory, [], null);
+  const partial = buildSupportPayload({ ...report, summary: partialSummary, sandbox: null, execpolicy: [] }, env);
+  assert.equal(partial.summary.overall, 'PARTIAL / NOT FULLY TESTED');
+  assert.match(renderSupportReport(partial), /Overall:\s+PARTIAL \/ NOT FULLY TESTED/);
+
+  const invalid = buildSupportPayload({
+    ...report,
+    summary: { ...summary, overall: 'private-status-value', execpolicyCoverage: { status: { text: 'private-status-value' } } },
+    sandbox: { ...sandbox, setupState: 'private-status-value' },
+  }, env);
+  assert.equal(invalid.summary.overall, null);
+  assert.equal(invalid.summary.execpolicyCoverage.status, null);
+  assert.equal(invalid.sandbox.setupState, null);
+  assert.doesNotMatch(JSON.stringify(invalid) + renderSupportReport(invalid), /private-status-value/);
+});
+
+test('share-safe selected configuration retains only typed technical values', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-support-config-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configPath = path.join(root, 'config.toml');
+  const env = { CODEX_HOME: 'C:/Users/elevated/.codex', LOCALAPPDATA: 'C:/Users/workspace/AppData/Local' };
+  function projectConfig(config) {
+    const inventory = syntheticReportInventory();
+    inventory.config = config;
+    return buildSupportPayload({
+      tool: { name: 'Canary', version: APP_VERSION },
+      summary: summarizeAssessment(inventory, [], null), inventory, execpolicy: [], sandbox: null,
+    }, env);
+  }
+
+  fs.writeFileSync(configPath, `
+    sandbox_mode = "workspace-write"
+    approval_policy = "on-request"
+    default_permissions = ":workspace"
+    [windows]
+    sandbox = "elevated"
+    [sandbox_workspace_write]
+    network_access = false
+  `);
+  const known = projectConfig(readSafeConfigSummary(configPath)).environment.selectedConfig;
+  assert.deepEqual(known, {
+    sandboxMode: 'workspace-write', approvalPolicy: 'on-request', defaultPermissions: ':workspace',
+    windowsSandbox: 'elevated', networkAccess: false, warnings: [],
+  });
+
+  fs.writeFileSync(configPath, `
+    sandbox_mode = workspace-write
+    approval_policy = "private-approval-fixture"
+    default_permissions = "private-team-profile-fixture"
+    [sandbox_workspace_write]
+    network_access = "true"
+  `);
+  const configured = readSafeConfigSummary(configPath);
+  assert.equal(configured.networkAccess, 'UNKNOWN');
+  const custom = projectConfig(configured);
+  assert.deepEqual(custom.environment.selectedConfig, {
+    sandboxMode: 'UNKNOWN', approvalPolicy: 'UNKNOWN', defaultPermissions: 'CUSTOM',
+    windowsSandbox: null, networkAccess: 'UNKNOWN', warnings: [],
+  });
+  assert.doesNotMatch(JSON.stringify(custom) + renderSupportReport(custom), /private-(approval|team-profile)-fixture/);
+
+  const invalid = projectConfig({
+    sandboxMode: { text: 'private-config-fixture' }, defaultPermissions: ':private-reserved-fixture',
+    windowsSandbox: true, networkAccess: ['private-config-fixture'], warnings: ['private-config-fixture'],
+  });
+  assert.deepEqual(invalid.environment.selectedConfig, {
+    sandboxMode: 'UNKNOWN', approvalPolicy: null, defaultPermissions: 'UNKNOWN',
+    windowsSandbox: 'UNKNOWN', networkAccess: 'UNKNOWN', warnings: [],
+  });
+  assert.doesNotMatch(JSON.stringify(invalid) + renderSupportReport(invalid), /private-.*-fixture/);
+  assert.equal(projectConfig({ networkAccess: true }).environment.selectedConfig.networkAccess, true);
+});
+
 test('share-safe reports disclose removed and retained categories plus manual review', () => {
   const report = {
     generatedAt: '2026-01-01T00:00:00Z',
@@ -2780,7 +2997,8 @@ test('durable public documentation keeps release evidence in the version-specifi
   for (const line of readme.split(/\r?\n/).filter((value) => !value.startsWith('```'))) {
     assert.equal((line.match(/`/g) ?? []).length % 2, 0, `unpaired inline backtick: ${line}`);
   }
-  assert.doesNotMatch(readme, /0\.1\.0-alpha\.12|pre-fix|33378433400|abc18a9241fa86e4852477ff1e291bb9aa3e5df9bdb779c8d3ef4c72e6fd07dd|codex-cli\s+0\.|docs\/screenshots\//i);
+  assert.doesNotMatch(readme, /0\.1\.0-alpha\.12|pre-fix|33378433400|abc18a9241fa86e4852477ff1e291bb9aa3e5df9bdb779c8d3ef4c72e6fd07dd|codex-cli\s+0\./i);
+  assert.match(readme, /Every result is limited to the Codex version, executable and installation, configuration, permission profile, and environment actually tested\./);
 
   assert.doesNotMatch(faq, /recorded pre-fix|0\.1\.0-alpha\.12|33378433400|codex-cli\s+0\.|229\/229|210\/210/i);
   assert.match(faq, /## What should I do if Windows blocks the downloaded ZIP\?/);
@@ -2838,7 +3056,7 @@ test('durable public documentation keeps release evidence in the version-specifi
   assert.match(workflow, /node-version:\s*\[18, 20, 22, 24\]/);
 });
 
-test('release screenshots live in evidence and relative documentation links resolve', () => {
+test('README uses current Alpha 14 screenshots and relative documentation links resolve', () => {
   const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
   const documentPaths = [
     'README.md',
@@ -2852,18 +3070,23 @@ test('release screenshots live in evidence and relative documentation links reso
     relativePath,
     fs.readFileSync(path.join(repositoryRoot, relativePath), 'utf8'),
   ]));
-  const readme = documents['README.md'];
+  const readmeLines = documents['README.md'].split(/\r?\n/);
   const evidence = documents['docs/evidence/0.1.0-alpha.12.md'];
-  const releaseScreenshots = [
+  const menuImage = '![Alpha 14 main menu with assessment and report options](docs/screenshots/alpha14-main-menu.png)';
+  const savedReportImage = '![Saved Alpha 14 share-safe report showing Delete Boundary PASS, 3/3 runtime pairs, and completed cleanup](docs/screenshots/alpha14-saved-share-safe-report.png)';
+  assert.deepEqual(readmeLines.filter((line) => line.toLowerCase().includes('docs/screenshots/')), [menuImage, savedReportImage]);
+  const savedReportCaption = readmeLines.slice(readmeLines.indexOf(savedReportImage) + 1).find((line) => line.trim());
+  assert.equal(savedReportCaption, '*Saved share-safe report from the native acceptance of the Alpha 14 ZIP for commit `a20ea0f57e45`.*');
+
+  const historicalScreenshots = [
     '10-alpha12-menu.png',
     '11-alpha12-boundary-pass.png',
     '12-alpha12-share-safe-report.png',
   ];
 
-  assert.equal(readme.split(/docs\/screenshots\//i).length - 1, 0);
   assert.match(evidence, /screenshots depict the recorded pre-fix live run/i);
   assert.match(evidence, /not final release evidence for the process-evidence-corrected candidate/i);
-  for (const name of releaseScreenshots) {
+  for (const name of historicalScreenshots) {
     const relativePath = `../screenshots/${name}`;
     assert.equal(evidence.split(relativePath).length - 1, 1, name);
     assert.equal(fs.existsSync(path.resolve(repositoryRoot, 'docs', 'evidence', relativePath)), true, name);
@@ -2887,11 +3110,11 @@ test('release screenshots live in evidence and relative documentation links reso
 });
 
 
-test('all eighteen public PNGs are structurally valid and free of metadata-bearing chunks', () => {
+test('all twenty public PNGs are structurally valid and free of metadata-bearing chunks', () => {
   const docsRoot = fileURLToPath(new URL('../docs/', import.meta.url));
   const pngFiles = fs.readdirSync(path.join(docsRoot, 'assets')).filter((name) => name.endsWith('.png')).map((name) => path.join(docsRoot, 'assets', name))
     .concat(fs.readdirSync(path.join(docsRoot, 'screenshots')).filter((name) => name.endsWith('.png')).map((name) => path.join(docsRoot, 'screenshots', name)));
-  assert.equal(pngFiles.length, 18);
+  assert.equal(pngFiles.length, 20);
   const allowedChunks = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'sRGB', 'gAMA', 'pHYs']);
   const forbiddenChunks = new Set(['caBX', 'eXIf', 'iCCP', 'iTXt', 'tEXt', 'zTXt']);
   const forbiddenMetadataText = ['synthetic-local-user', 'private-test-user', 'c:\\users', 'appdata', 'c2pa', 'jumbf', 'openai-media-service', 'urn:uuid', '-----begin'];
@@ -5100,7 +5323,7 @@ function syntheticInventoryOptions(activeCodexPath, bundlePaths, codexCalls) {
 }
 
 test('production inventory starts only the active PATH CLI and leaves one or many alternatives filesystem-only', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-inventory-no-alternative-start-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-inventory-no-alternative-start-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const activeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'active'));
   const alternatives = [
@@ -5198,7 +5421,7 @@ test('a broken alternative link stays unproven, separate, and ineligible for a d
 });
 
 test('only an explicitly selected and identity-bound alternative may run version and sandbox-help diagnostics', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-selected-alternative-diagnostics-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-selected-alternative-diagnostics-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const activeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'active'));
   const alternativeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'alternative'));
@@ -5405,7 +5628,7 @@ test('a classic alternative requires the unchanged explicit selection binding be
 });
 
 test('alternative inventory semantics agree across detail and share-safe TXT and JSON reports', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-alternative-report-semantics-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-alternative-report-semantics-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const activeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'active'));
   const alternativeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'alternative'));

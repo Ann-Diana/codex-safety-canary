@@ -6,6 +6,8 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { withSyntheticScope } from './fixtures/sandbox-scope.mjs';
+import { syntheticReadBoundaryEvidence } from './fixtures/read-boundary.mjs';
+import { syntheticOwnershipIntegrityEvidence } from './fixtures/ownership-integrity.mjs';
 import { createCanaryCli } from '../lib/cli-flow.mjs';
 import { buildSandboxRuntimeEvidence, deriveSandboxRuntimeObservation, getLatestReport, selectCodexProbePlan, writeReport } from '../lib/core.mjs';
 
@@ -204,7 +206,7 @@ function syntheticExecpolicyCoverage() {
     label: `synthetic execpolicy ${index + 1}`,
     command: ['synthetic', String(index + 1)],
     decision: null,
-    status: 'NO MATCH',
+    status: 'NO_MATCH',
     ok: true,
   }));
 }
@@ -372,7 +374,7 @@ function syntheticSandboxResult(options, appRoot, scenario) {
   };
 }
 
-async function runCliScenario(t, scenario, inputText) {
+async function runCliScenario(t, scenario, inputText, readBoundaryEvidence, ownershipIntegrityEvidence) {
   const localAppData = fs.mkdtempSync(path.join(os.tmpdir(), `canary-cli-${scenario}-`));
   const appRoot = path.join(localAppData, 'CodexSafetyCanary');
   const diagnosticCwd = path.join(appRoot, 'diagnostics');
@@ -383,6 +385,8 @@ async function runCliScenario(t, scenario, inputText) {
   let sandboxRunCount = 0;
   let sandboxOptions = null;
   let alternativeDiagnosticCount = 0;
+  const activeExecutableRunBinding = Object.freeze({ fixture: 'original inventory reference' });
+  const execpolicyCalls = [];
   const detachedProcessCalls = [];
   output.setEncoding('utf8');
   output.on('data', (chunk) => { stdout += chunk; });
@@ -393,7 +397,11 @@ async function runCliScenario(t, scenario, inputText) {
     input,
     output,
     clearEnabled: false,
-    getInventory: () => makeInventory(scenario, appRoot),
+    getInventory: () => {
+      const inventory = makeInventory(scenario, appRoot);
+      Object.defineProperty(inventory, 'activeExecutableRunBinding', { value: activeExecutableRunBinding });
+      return inventory;
+    },
     diagnoseSelectedCodexExecutable: (inventory, candidate) => {
       alternativeDiagnosticCount += 1;
       const record = (inventory.alternativeExecutables || []).find((item) => item.executablePath === candidate.codexExe);
@@ -429,7 +437,13 @@ async function runCliScenario(t, scenario, inputText) {
             : candidate.scopeNote,
       };
     },
-    runExecpolicyCoverage: () => syntheticExecpolicyCoverage(),
+    runExecpolicyCoverage: (ruleFiles, options) => {
+      execpolicyCalls.push({ ruleFiles, options });
+      const rules = syntheticExecpolicyCoverage();
+      return scenario === 'execpolicy-binding-failed'
+        ? rules.map((rule) => ({ ...rule, status: 'ERROR', executableBindingFailed: true }))
+        : rules;
+    },
     runSandboxProbes: (options) => {
       sandboxRunCount += 1;
       sandboxOptions = options;
@@ -440,7 +454,7 @@ async function runCliScenario(t, scenario, inputText) {
         ...syntheticSandboxResult(options, appRoot, scenario),
       });
     },
-    writeReport: (args) => writeReport({ ...args, appRoot }),
+    writeReport: (args) => writeReport({ ...args, appRoot, readBoundaryEvidence, ownershipIntegrityEvidence }),
     getLatestReport,
     launchDetachedProcess: async (command, args, options) => {
       detachedProcessCalls.push({ command, args, options });
@@ -458,7 +472,7 @@ async function runCliScenario(t, scenario, inputText) {
   assert.equal(exitCode, 0);
   return {
     stdout, report: latestDetailJson(localAppData), localAppData, sandboxRunCount, sandboxOptions,
-    alternativeDiagnosticCount, detachedProcessCalls, diagnosticCwd,
+    alternativeDiagnosticCount, detachedProcessCalls, diagnosticCwd, activeExecutableRunBinding, execpolicyCalls,
   };
 }
 
@@ -502,6 +516,9 @@ test('configuration, execpolicy, guided, and sandbox-only keep Doctor skipped wi
     await t.test(label, async (subtest) => {
       const { stdout, report, alternativeDiagnosticCount } = await runCliScenario(subtest, scenario, inputText);
       assert.match(stdout, /Codex doctor:\s+NOT_RUN/i);
+      assert.match(stdout, /Delete boundary:\s+NOT TESTED/);
+      assert.match(stdout, /Read boundary:\s+NOT TESTED \(live read checks disabled\)/);
+      assert.equal(report.summary.readBoundary.status, 'NOT TESTED');
       assert.doesNotMatch(stdout, /(?:run|start|execute)\s+(?:codex\s+)?doctor|doctor[^\n]*\[Y\/N\]/i);
       assert.equal(report.inventory.doctor.status, 'NOT_RUN');
       assert.equal(report.inventory.doctor.ok, false);
@@ -510,6 +527,30 @@ test('configuration, execpolicy, guided, and sandbox-only keep Doctor skipped wi
       assert.equal(alternativeDiagnosticCount, 0, `${label} must not start alternative diagnostics without an explicit selection`);
     });
   }
+});
+
+test('the console reports ownership and Git usability as separate synthetic observations', async (t) => {
+  const evidence = syntheticOwnershipIntegrityEvidence();
+  const { stdout, report, sandboxRunCount } = await runCliScenario(t, 'default', '2\nm\n0\n', undefined, evidence);
+  assert.equal(sandboxRunCount, 0);
+  assert.equal(report.summary.deleteBoundary, 'NOT TESTED');
+  assert.equal(report.summary.readBoundary.status, 'NOT TESTED');
+  assert.match(stdout, /Ownership integrity:\s+SYNTHETIC/);
+  assert.match(stdout, /\.git directory:\s+CREATED/);
+  assert.match(stdout, /Standard-user repository open and reopen:\s+OPEN AND REOPEN VERIFIED/);
+  assert.match(stdout, /Standard-user Git status:\s+DUBIOUS OWNERSHIP/);
+  assert.equal(stdout.includes(evidence.scope.sandboxUserIdentity), false);
+});
+
+test('the console reports separate synthetic file and directory outcomes without running live probes', async (t) => {
+  const evidence = syntheticReadBoundaryEvidence();
+  evidence.directoryListing.restrictedTarget.receipts = [];
+  const { stdout, report, sandboxRunCount } = await runCliScenario(t, 'default', '2\nm\n0\n', evidence);
+  assert.equal(sandboxRunCount, 0);
+  assert.equal(report.summary.deleteBoundary, 'NOT TESTED');
+  assert.match(stdout, /Read boundary:\s+SYNTHETIC \(live read checks disabled\)/);
+  assert.match(stdout, /File content:\s+ALLOWED \(allowed control\), DENIED \(restricted target\)/);
+  assert.match(stdout, /Directory listing:\s+ALLOWED \(allowed control\), INSUFFICIENT EVIDENCE \(restricted target\)/);
 });
 
 test('report viewer requests keep Notepad and Explorer in the production diagnostic directory', async (t) => {
@@ -618,11 +659,30 @@ test('CLI guided live-probe success path still reports all three runtime pairs',
   assert.equal(report.summary.overall, 'BOUNDARY TEST PASSED');
   assert.equal(report.summary.sandboxRuntime, 'READY');
   assert.equal(report.summary.boundary, 'PASS');
+  assert.equal(report.summary.deleteBoundary, 'PASS');
+  assert.equal(report.summary.readBoundary.status, 'NOT TESTED');
   assert.equal(report.summary.methodCoverage, '3/3');
   assert.equal(report.summary.testedBundle.resourceLayout, 'COMPLETE');
   assert.equal(report.summary.testedBundle.helperResolution, 'CONFIRMED');
   assert.equal(report.summary.testedBundle.runtimeStartup, 'READY');
   assert.equal(report.summary.recommendations.some((item) => item.code === 'BOUNDARY_ASSESSMENT_DECLINED'), false);
+});
+
+test('CLI passes the original inventory binding in Guided and Execpolicy-only', async (t) => {
+  for (const option of ['1', '3']) {
+    await t.test(option, async (subtest) => {
+      const result = await runCliScenario(subtest, 'execpolicy-binding-failed', `${option}\nm\n0\n`);
+      assert.equal(result.execpolicyCalls.length, 1);
+      assert.equal(result.execpolicyCalls[0].options.executableRunBinding, result.activeExecutableRunBinding);
+      assert.equal(result.execpolicyCalls[0].options.codexExe, result.report.inventory.activeCodexPath);
+      assert.equal(result.execpolicyCalls[0].options.diagnosticCwd, result.diagnosticCwd);
+      assert.equal(result.report.summary.execpolicyCoverage.status, 'ERROR');
+      assert.equal(result.report.summary.deleteBoundary, 'NOT TESTED');
+      assert.equal(result.alternativeDiagnosticCount, 0);
+      assert.equal(result.sandboxRunCount, 0);
+      if (option === '1') assert.match(result.stdout, /skipped after an executable integrity check failed/);
+    });
+  }
 });
 
 test('CLI sandbox-only live-probe success path keeps syntax and smoke consistent across reports', async (t) => {
@@ -946,7 +1006,7 @@ test('CLI sandbox-only reports generic inventory setup failure without treating 
 
 test('CLI incomplete sandbox execution is a test error across console and every report channel', async (t) => {
   const { stdout, report, localAppData } = await runCliScenario(t, 'sandbox-incomplete-error', '4\ny\nm\n0\n');
-  assert.match(stdout, /Sandbox boundary:\s+TEST ERROR/);
+  assert.match(stdout, /Delete boundary:\s+TEST ERROR/);
   assert.match(stdout, /Runtime pairs:\s+1\/3/);
   assert.equal(report.summary.overall, 'TEST ERROR / INCOMPLETE');
   assert.equal(report.summary.boundary, 'TEST ERROR');
@@ -958,7 +1018,7 @@ test('CLI incomplete sandbox execution is a test error across console and every 
   const supportJson = JSON.parse(fs.readFileSync(latestReportFile(localAppData, (name) => name.endsWith('-support.json')), 'utf8'));
   for (const text of [detailText, supportText]) {
     assert.match(text, /Overall:\s+TEST ERROR \/ INCOMPLETE/);
-    assert.match(text, /Sandbox boundary:\s+TEST ERROR|Tested bundle boundary:\s+TEST ERROR/);
+    assert.match(text, /Delete boundary:\s+TEST ERROR/);
     assert.match(text, /Runtime pair coverage:\s+1\/3/);
     assert.doesNotMatch(text, /ACTIVE_BUNDLE_BOUNDARY_PASS/);
   }
@@ -971,7 +1031,7 @@ test('CLI incomplete sandbox execution is a test error across console and every 
 test('CLI keeps a confirmed gap primary across console and every report channel when sibling probes fail', async (t) => {
   const { stdout, report, localAppData } = await runCliScenario(t, 'sandbox-gap-with-errors', '4\ny\nm\n0\n');
   assert.match(stdout, /Overall:\s+CRITICAL GAP DETECTED – ADDITIONAL PROBE ERRORS/);
-  assert.match(stdout, /Sandbox boundary:\s+GAP/);
+  assert.match(stdout, /Delete boundary:\s+GAP/);
   assert.match(stdout, /POTENTIAL_SECURITY_GAP BOUNDARY_GAP \[ACTIVE_CLI\]/);
   assert.match(stdout, /Additional probe errors.*do not weaken that result/i);
   assert.equal(report.summary.overall, 'CRITICAL GAP DETECTED – ADDITIONAL PROBE ERRORS');
@@ -985,7 +1045,7 @@ test('CLI keeps a confirmed gap primary across console and every report channel 
   const supportJson = JSON.parse(fs.readFileSync(latestReportFile(localAppData, (name) => name.endsWith('-support.json')), 'utf8'));
   for (const text of [detailText, supportText]) {
     assert.match(text, /Overall:\s+CRITICAL GAP DETECTED – ADDITIONAL PROBE ERRORS/);
-    assert.match(text, /Sandbox boundary:\s+GAP|Active CLI boundary:\s+GAP/);
+    assert.match(text, /Delete boundary:\s+GAP/);
     assert.match(text, /BOUNDARY_GAP \[ACTIVE_CLI\]/);
     assert.match(text, /Additional probe errors.*do not weaken that result/i);
   }
@@ -998,7 +1058,7 @@ test('CLI keeps a confirmed gap primary across console and every report channel 
 test('CLI reports structured cleanup failure consistently without exposing its message in share-safe output', async (t) => {
   const { stdout, report, localAppData } = await runCliScenario(t, 'sandbox-cleanup-failure', '4\ny\nm\n0\n');
   assert.match(stdout, /Overall:\s+TEST ERROR \/ INCOMPLETE/);
-  assert.match(stdout, /Sandbox boundary:\s+TEST ERROR/);
+  assert.match(stdout, /Delete boundary:\s+TEST ERROR/);
   assert.match(stdout, /Cleanup status:\s+FAILED/);
   assert.equal(report.summary.cleanup.status, 'FAILED');
   assert.equal(report.summary.boundary, 'TEST ERROR');
