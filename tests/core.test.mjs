@@ -5323,7 +5323,7 @@ function syntheticInventoryOptions(activeCodexPath, bundlePaths, codexCalls) {
 }
 
 test('production inventory starts only the active PATH CLI and leaves one or many alternatives filesystem-only', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-inventory-no-alternative-start-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-inventory-no-alternative-start-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const activeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'active'));
   const alternatives = [
@@ -5421,7 +5421,7 @@ test('a broken alternative link stays unproven, separate, and ineligible for a d
 });
 
 test('only an explicitly selected and identity-bound alternative may run version and sandbox-help diagnostics', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-selected-alternative-diagnostics-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-selected-alternative-diagnostics-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const activeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'active'));
   const alternativeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'alternative'));
@@ -5628,7 +5628,7 @@ test('a classic alternative requires the unchanged explicit selection binding be
 });
 
 test('alternative inventory semantics agree across detail and share-safe TXT and JSON reports', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'canary-alternative-report-semantics-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'canary-alternative-report-semantics-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const activeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'active'));
   const alternativeCodexPath = createSyntheticClassicCodexBundle(path.join(root, 'alternative'));
