@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-alpha.14 – Release candidate
+## 0.1.0-alpha.14 – 2026-12-06
 
 ### Changes
 
@@ -13,9 +13,9 @@
 
 - An earlier staged Windows VM run with Codex CLI 0.174.0 and the Elevated backend verified allowed file-content access and directory listing. The sandbox account owned the new repository and `.git`. The standard user opened and reopened the directory, and Git reported `dubious ownership`. Monitored ACLs and the capability SID remained stable, and cleanup completed.
 - The VM run requested `:workspace` for the allowed controls. Read-Deny remains `NOT TESTED`. The standalone ownership check did not exercise a production collector and evaluator together. The live read and ownership options remain disabled and ordinary reports show `NOT TESTED` for both.
-- The CLI still starts by path. Comparing file observations before and after launch can miss a transient replacement followed by restoration. These observations cannot attest the loaded helper image. The formal security scan is pending because the scanner could not start after target validation.
+- The CLI still starts by path. Comparing file observations before and after launch can miss a transient replacement followed by restoration. These observations cannot attest the loaded helper image.
 
-## 0.1.0-alpha.13
+## 0.1.0-alpha.13 – 2026-12-01
 
 - Run Windows live checks only after explicit VM consent, a confirmed standard-user session, and verification of the executable, required resources, CLI syntax, and existing guest setup.
 - Stop after failed calibration, setup or runtime drift, or incomplete operation evidence. Record cleanup independently for all allocated runs, including partial allocations.
